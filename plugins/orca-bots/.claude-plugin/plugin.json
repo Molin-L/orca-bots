@@ -1,0 +1,18 @@
+{
+  "name": "orca-bots",
+  "version": "0.1.0",
+  "description": "Orca bots agent plugin. Ships a demo skill (orca-hello) that shows the plugin layout end to end.",
+  "author": {
+    "name": "Molin. L"
+  },
+  "repository": "https://github.com/Molin-L/orca-bots",
+  "license": "MIT",
+  "keywords": [
+    "agent",
+    "skills",
+    "demo"
+  ],
+  "skills": [
+    "./skills/orca-hello"
+  ]
+}

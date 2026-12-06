@@ -1,0 +1,27 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "orca-bots",
+  "description": "Orca bots — agent skills for Claude Code and other Agent Skills agents",
+  "owner": {
+    "name": "Molin. L",
+    "url": "https://github.com/Molin-L"
+  },
+  "plugins": [
+    {
+      "name": "orca-bots",
+      "description": "Orca bots agent plugin. Ships a demo skill (orca-hello) that shows the plugin layout end to end.",
+      "author": {
+        "name": "Molin. L"
+      },
+      "source": "./plugins/orca-bots",
+      "version": "0.1.0",
+      "category": "workflow",
+      "tags": [
+        "agent",
+        "skills",
+        "demo"
+      ],
+      "homepage": "https://github.com/Molin-L/orca-bots"
+    }
+  ]
+}

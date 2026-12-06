@@ -1,0 +1,32 @@
+# orca-bots — agent plugin marketplace
+
+This is a **plugin repo**: it ships skills, has no build, no tests, and no
+release pipeline.
+
+The skills are dual-agent: Claude Code loads them via the plugin manifest;
+Codex and other Agent Skills agents via the `.agents/skills/` symlinks and
+`npx skills`. Content lives in ONE place — `plugins/orca-bots/skills/` —
+and everything else is a symlink; never duplicate skill content.
+
+## Workflow
+
+- Commit directly to `main`.
+- Use conventional commits (`feat(orca-hello): …`, `docs: …`).
+
+## Layout
+
+- `plugins/orca-bots/` — the plugin; register new skills in
+  `.claude-plugin/plugin.json` (`skills` array).
+- `plugins/orca-bots/skills/<name>/` — one skill each: `SKILL.md` +
+  `references/` + optional `scripts/` (committed executable).
+- `plugins/orca-bots/commands/<name>.md` — thin slash commands that point at
+  a skill.
+- `.agents/skills/<name>` — relative symlink to the skill dir. **Adding a
+  skill means both registrations**: the `plugin.json` entry AND
+  `ln -s ../../plugins/orca-bots/skills/<name> .agents/skills/<name>`.
+- `AGENTS.md` — symlink to `CLAUDE.md`.
+
+## Verification
+
+`bash -n` every shell script, `python3 -m py_compile` every Python script,
+and `npx skills add . --list` must list every skill.
