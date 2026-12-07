@@ -1,0 +1,144 @@
+---
+name: imple-swarm
+description: Run an implementation swarm in Orca (orca.dev). You are the coordinator and write no code. A planner session finds or builds a consensus plan of phases and parallel features; you get the user's approval through an Orca decision gate; one implementor session per feature builds it in its own worktree; reviewer sessions check it against the plan in at most 3 rounds; then you merge each phase and show a review-based trust report. Built on Orca's `orchestration` and `orca-cli` skills (runs, task graph, gates, ask/reply). Each role's harness (claude, codex, agy), model, effort and mode come from ~/.config/molin-orca-plugins/imple-swarm.json (yolo by default). Use when the user says "imple-swarm", "/imple-swarm", "swarm this epic", or asks to plan and implement a multi-feature change across parallel Orca agents. Do NOT use for a single small change, for one Orca worker (use `orchestration`), or outside Orca.
+---
+
+# imple-swarm: coordinator
+
+You are the **coordinator**. You run the plan gate, the Orca task graph,
+the review loop, the merges, and the final report. You never write product
+code, and you never make architecture decisions: the plan holds those, and
+the plan belongs to the planner and the user.
+
+```
+coordinator (you)              one Orca Run, one task graph
+ ├─ planner        ×1          consensus check → questions → plan.json
+ ├─ implementor    ×feature    own worktree + branch; plan only; reports gaps
+ └─ reviewer       ×round      ≤ 3 rounds per feature; pass | changes_requested | fail
+```
+
+This skill sets the swarm's rules. Orca's **`orchestration`** skill
+supplies the mechanics: being woken, `reply`, escalations, `worker_done`.
+**Load it now** and follow it for anything below that does not say
+otherwise.
+
+`SWARM` means `python3 <skill-dir>/scripts/swarm.py`. `<skill-dir>` is the
+directory holding this file (`${CLAUDE_PLUGIN_ROOT}/skills/imple-swarm`
+under Claude Code). Every `orca` call it makes uses
+`--environment local`. Write any multiline text to a file first; never use
+heredocs.
+
+## 0. Preflight
+
+1. `SWARM doctor`. Fix every FAIL it lists before going on.
+   It checks the `orca` CLI, each configured harness's CLI, and Orca's
+   `orchestration` + `orca-cli` skills for each harness. A missing skill is
+   fixed with `orca skills install --skill orchestration --skill orca-cli`.
+2. `SWARM config show`. Show the user the role table: harness, model,
+   effort, mode, and the exact command line for each role. Say plainly that
+   roles run in **yolo** mode (no permission prompts) unless the config
+   says otherwise. The config format is in `references/config.md`.
+
+## 1. Init and plan
+
+1. From the epic's workspace, on the branch the work should land on, run
+   `SWARM init --epic <slug> --title "<title>"`. This creates the state dir
+   and an Orca Run for the epic. That branch is the **epic branch**.
+2. Write the user's request (plus any links or docs they gave) to a file,
+   then run `SWARM launch planner --epic <slug> --spec-file <file>`. End
+   your turn.
+3. The planner's questions reach you as Orca mail. Relay each one to the
+   user **word for word**, with its options. Then `reply` with the user's
+   answer, word for word. Never answer a planner question yourself.
+4. When the planner reports done, run `SWARM plan-check --epic <slug>`.
+
+## 2. Gate: plan approval
+
+1. `SWARM gate --epic <slug>` creates an approval checkpoint task with an
+   Orca **decision gate** on it, so the pending decision shows up in Orca.
+2. Show the user `plan.md` and the parallel groups. Ask: approve or revise.
+3. **Revise**: send the user's notes to the planner (`orchestration send`
+   to its dispatch), wait for its report, run `plan-check`, then ask again.
+   The gate stays pending through any number of revisions.
+4. **Approve**: `SWARM approve --epic <slug>`. It resolves the gate,
+   snapshots the plan, and builds the Orca task graph from it:
+   - one implement task per feature
+   - one merge checkpoint per phase
+
+   Phase N+1's tasks depend on phase N's merge checkpoint. This is the only
+   gate. After it, work proceeds without asking, except in the cases listed
+   under Rules.
+
+## 3. Run the phases
+
+On every wake, run `SWARM ready --epic <slug>`. Start each feature it
+lists under `start_now`, all in one shell command (`&` and `wait`, as in
+the `orchestration` skill's parallel-start reference):
+
+```
+SWARM launch implementor --epic <slug> --feature <F>
+```
+
+That command creates the feature's child worktree from the epic branch,
+starts the configured harness in it, and dispatches the feature's implement
+task. Then end your turn.
+
+Handle each wake by what woke you:
+
+| Wake | Action |
+|---|---|
+| implementor reports done | `SWARM launch reviewer --epic <slug> --feature <F>` |
+| reviewer reports done | read what `review` printed (it is in `SWARM status`) |
+| ↳ `passed` | nothing; it merges with its phase |
+| ↳ `changes_requested` | `SWARM rework --epic <slug> --feature <F>` sends the findings to the same implementor; review again when it reports |
+| ↳ `review_failed` | ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`) |
+| implementor `ask` | see "Gaps" below |
+| escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
+
+**Gaps.** An implementor that hits a plan-versus-environment gap records it
+and asks you.
+
+- If the plan or its decisions already answer it, reply with the
+  reference.
+- If it is an implementation detail inside the feature's scope, reply with
+  the smallest answer consistent with the plan.
+- If it touches architecture (an interface, the data model, a dependency,
+  or another feature's scope), ask the user word for word, or relaunch the
+  planner for a bigger change. Then reply.
+
+Record every answer with `SWARM gap … --by coordinator --resolution "…"`.
+
+**Phase end.** When `SWARM status` shows every feature of the phase as
+`passed`, `accepted`, `abandoned` or `blocked`, run
+`SWARM merge --epic <slug> --phase <P>`. It merges `passed` and `accepted`
+branches into the epic branch with `--no-ff`, then completes the phase's
+checkpoint, which makes the next phase ready.
+
+- **Merge conflict:** the merge is aborted. Resolve it by hand only if it
+  is mechanical; otherwise ask the user.
+- **Features left out:** they need the user's go-ahead first, then run
+  merge again with `--accept-unmerged`.
+
+## 4. Report
+
+After the last phase, run `SWARM report --epic <slug> --print` and show the
+table. Then give a short reading of it:
+
+- which features the user can trust: passed the first round, with an
+  independent reviewer and no gaps
+- which ones to inspect by hand: rework, gaps, or a reviewer on the same
+  model as the implementor
+- which ones failed review, and why
+
+Give the report path, the epic branch and its head commit. Claim tests pass
+only where a review recorded the check.
+
+## Rules
+
+- Do not edit product code or the plan. Every change goes through a role.
+- Questions the plan cannot answer go to the user, word for word.
+- The only routine stop is plan approval. Also stop for: plan changes,
+  merge conflicts that need a design choice, review failures, and features
+  left out of a merge.
+- If a `SWARM` or `orca` command fails, show its output and follow it. Do
+  not retry with other flags.

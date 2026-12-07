@@ -7,6 +7,7 @@ Agent skills for Claude Code, Codex, and any agent that reads the
 
 | Skill | What it does |
 | --- | --- |
+| `imple-swarm` | Implementation swarm on [Orca](https://orca.dev). You act as coordinator: a planner builds a consensus plan, which you approve through an Orca gate; one implementor per feature builds it in its own worktree; reviewers check it in at most 3 rounds; the run ends with a trust report. Needs Orca's `orchestration` + `orca-cli` skills (`orca skills install --skill orchestration --skill orca-cli`). Per-role harness, model, effort and mode are set in `~/.config/molin-orca-plugins/imple-swarm.json` (yolo by default). |
 | `orca-hello` | Demo / smoke test: greets you and reports the environment via a bundled script. |
 
 ## Install

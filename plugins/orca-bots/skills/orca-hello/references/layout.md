@@ -12,6 +12,8 @@ plugins/orca-bots/
 .agents/skills/<name>                symlink to the skill, for Codex and other agents
 ```
 
+Skills: `orca-hello` (this demo), `imple-swarm` (Orca implementation swarm).
+
 ## Adding a skill
 
 1. Create `plugins/orca-bots/skills/<name>/SKILL.md` with `name` and
