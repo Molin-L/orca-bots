@@ -9,16 +9,15 @@
   "plugins": [
     {
       "name": "orca-bots",
-      "description": "Orca bots agent plugin: imple-swarm (coordinator + planner / implementor / reviewer swarm on Orca's orchestration) and the orca-hello demo skill.",
+      "description": "Orca bots agent plugin: imple-swarm, an implementation swarm on Orca's orchestration (coordinator + planner / implementor / reviewer).",
       "author": {
         "name": "Molin. L"
       },
       "source": "./plugins/orca-bots",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "category": "workflow",
       "tags": [
         "agent",
-        "demo",
         "orca",
         "orchestration",
         "skills",

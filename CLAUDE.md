@@ -11,7 +11,7 @@ and everything else is a symlink; never duplicate skill content.
 ## Workflow
 
 - Commit directly to `main`.
-- Use conventional commits (`feat(orca-hello): …`, `docs: …`).
+- Use conventional commits (`feat(imple-swarm): …`, `docs: …`).
 
 ## Layout
 
@@ -24,6 +24,8 @@ and everything else is a symlink; never duplicate skill content.
 - `.agents/skills/<name>` — relative symlink to the skill dir. **Adding a
   skill means both registrations**: the `plugin.json` entry AND
   `ln -s ../../plugins/orca-bots/skills/<name> .agents/skills/<name>`.
+  Removing one undoes both. Bump `version` in `plugin.json` and
+  `marketplace.json` either way.
 - `AGENTS.md` — symlink to `CLAUDE.md`.
 
 ## Verification
