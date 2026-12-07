@@ -396,8 +396,31 @@ def cmd_accept(a):
     text = path.read_text()
     if adr_status(text) != "Accepted":
         die(f"set the ADR's Status to Accepted first ({path})")
-    update_epic(a.epic, phase="accepted", accepted=now())
-    print(f"accepted {path}")
+    sha = commit_adr(e, path, text)
+    update_epic(a.epic, phase="accepted", accepted=now(), adr_commit=sha)
+    print(f"accepted {path}; committed as {sha[:10]}")
+
+
+def commit_adr(e, path, text):
+    """Commit the ADR file alone, on the epic branch, before anything is
+    built on it. Other staged or unstaged work in the repo is left alone."""
+    ws, rel = e["workspace"], str(path.relative_to(e["workspace"]))
+    branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=ws)
+    if branch != e["branch"]:
+        die(f"workspace is on {branch or 'a detached HEAD'}, not the epic branch "
+            f"{e['branch']}; switch back before accepting")
+    if not git("status", "--porcelain", "--", rel, cwd=ws):
+        return git("log", "-1", "--format=%H", "--", rel, cwd=ws)  # already in
+    m = re.match(r"#\s*(\d+)\.?\s*(.+)", text.strip().splitlines()[0])
+    title = f"{m.group(1)} {m.group(2).strip()}" if m else path.stem
+    out, err = git("add", "--", rel, cwd=ws, check=True)
+    if out is None:
+        die(f"git add {rel} failed: {err}", code=1)
+    out, err = git("commit", "-m", f"docs(adr): {title}", "--only", "--", rel,
+                   cwd=ws, check=True)
+    if out is None:
+        die(f"committing {rel} failed: {err}", code=1)
+    return git("rev-parse", "HEAD", cwd=ws)
 
 
 def cmd_handoff(a):
@@ -416,16 +439,19 @@ def cmd_handoff(a):
         sys.exit(1)
     if not (d / "imple-plan.md").exists():
         die(f"write {d / 'imple-plan.md'} (the human summary) too")
+    if git("status", "--porcelain", "--", e["adr"], cwd=e["workspace"]):
+        die(f"{e['adr']} has uncommitted changes since `accept`; the ADR must be "
+            "committed exactly as accepted. Revert them, or re-open the ADR with the user")
+    plan["adr"] = e["adr"]
+    write_json(plan_p, plan)
     update_epic(a.epic, phase="handed_off", handed_off=now())
     imple = Path(sw.__file__).resolve()
     print("imple-swarm plan ok:")
     for pid, title, fids in groups:
         print(f"  {pid} {title}: {', '.join(fids)}")
-    print(f"\nRun it from {e['workspace']} (branch {e['branch']}):\n"
-          f"  /imple-swarm {e.get('title', a.epic)}: use the plan at {plan_p}\n"
-          f"which starts with:\n"
-          f"  python3 {imple} init --epic {plan.get('epic', a.epic)} "
-          f"--title \"{e.get('title', a.epic)}\" --plan {plan_p}")
+    print(f"\nimple-swarm picks it up from {e['workspace']} (branch {e['branch']}):\n"
+          f"  /imple-swarm {a.epic}\n"
+          f"which runs `python3 {imple} init --epic {a.epic} --from-plan-swarm {a.epic}`.")
 
 
 def cmd_cleanup(a):

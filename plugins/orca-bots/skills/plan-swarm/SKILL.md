@@ -54,7 +54,8 @@ validator. Write multiline text to files; never use heredocs.
    consequential first. Give each one its options and your recommendation.
    Record each answer word for word in the Decision log and update the
    draft. Repeat until the user is happy with the draft.
-5. Ask the user to **approve the draft**. When they do, run
+5. Ask the user to **approve the draft**, with options: **Approve draft
+   (Recommended)**, **Keep clarifying**, **Cancel**. When they approve, run
    `PSWARM approve-draft --epic <slug>`. From this point, explorers may
    start.
 
@@ -123,8 +124,13 @@ better, say so in your recommendation, and still let the user choose.
 
 1. Show the user the final ADR. Lead with Decision and Implementation
    advice, and summarise the facts that shaped them.
-2. When the user accepts it, set `Status: Accepted` in the ADR, then run
-   `PSWARM accept --epic <slug>`.
+2. Ask with options: **Accept (Recommended)**, **Another round**,
+   **Revise** (notes under "Other"). When the user accepts, set `Status: Accepted` in the ADR, then run
+   `PSWARM accept --epic <slug>`. This **commits the ADR**, and only that
+   file, on the epic branch as `docs(adr): NNNN <title>`. The decision is
+   then on record before anything is built on it. It does not ask
+   first: committing the accepted ADR is part of finishing plan-swarm.
+   Any other work in the repo stays uncommitted.
 
 ## 4. Hand off to imple-swarm
 
@@ -136,20 +142,32 @@ better, say so in your recommendation, and still let the user choose.
    - every decision comes from the ADR, citing it in `decisions[].source`
    - tasks name their files and interfaces
    - acceptance criteria are commands or observable behaviour
-2. Run `PSWARM handoff --epic <slug>`. It validates the plan with
-   imple-swarm's own checker and prints the command to start imple-swarm
-   with it. imple-swarm then skips its planner and goes straight to plan
-   approval.
-3. Offer to commit the ADR (`docs(adr): NNNN <title>`). Commit only if the
-   user says yes.
-4. Run `PSWARM cleanup --epic <slug>` to release any session still open.
+2. Run `PSWARM handoff --epic <slug>`. It:
+   - validates the plan with imple-swarm's own checker
+   - refuses if the ADR changed after it was committed
+   - links the ADR into the plan
+   - marks the run as handed off
+
+   imple-swarm then finds the plan by itself (`/imple-swarm <slug>`),
+   skips its planner, and goes straight to plan approval. Its implementors
+   and reviewers read the ADR, too.
+3. Run `PSWARM cleanup --epic <slug>` to release any session still open.
    Explorers and the challenger never create worktrees, so there are none
    to remove.
+4. Tell the user: the ADR's path and commit, the plan's phases and
+   features, and how to start building: `/imple-swarm <slug>`.
 
 ## Rules
 
 - The ADR is the single source of truth. Findings and answers only count
   once they are in it.
+- **Ask with options, not typed keywords.** Every question to the user,
+  including approvals, uses your harness's structured question tool
+  (`AskUserQuestion` in Claude Code), so the user picks instead of typing.
+  Put your recommendation first, marked "(Recommended)"; the user can
+  always answer in their own words with "Other". Only when your harness has
+  no such tool, ask with a short numbered list the user can answer by
+  number.
 - Every fact carries evidence. Every decision traces to the user's words.
 - Explorers and the challenger never edit the repo. If one does, discard
   the change and tell the user.

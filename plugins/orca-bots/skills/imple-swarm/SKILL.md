@@ -46,10 +46,14 @@ heredocs.
 1. From the epic's workspace, on the branch the work should land on, run
    `SWARM init --epic <slug> --title "<title>"`. This creates the state dir
    and an Orca Run for the epic. That branch is the **epic branch**.
-   **Handed-over plan:** if the user brings a plan from plan-swarm (an
-   accepted ADR plus `imple-plan.json`), add `--plan <path>` to `init`. The
-   plan is validated and copied in. Skip steps 2–4 and go straight to
-   section 2: the user still approves it at the gate.
+   **Plan from plan-swarm:** before writing a request, run `SWARM plans`.
+   It lists the finished plan-swarm runs for this repo, each with an
+   accepted, committed ADR and a validated plan. If the user names one, or
+   their request matches one, initialise with it:
+   `SWARM init --epic <slug> --title "<title>" --from-plan-swarm <slug>`.
+   Then skip steps 2–4 and go to section 2. The user still approves the
+   plan at the gate, and every implementor and reviewer brief points at
+   the ADR.
 2. Write the user's request (plus any links or docs they gave) to a file,
    then run `SWARM launch planner --epic <slug> --spec-file <file>`. End
    your turn.
@@ -62,7 +66,9 @@ heredocs.
 
 1. `SWARM gate --epic <slug>` creates an approval checkpoint task with an
    Orca **decision gate** on it, so the pending decision shows up in Orca.
-2. Show the user `plan.md` and the parallel groups. Ask: approve or revise.
+2. Show the user `plan.md` and the parallel groups, then ask with options:
+   **Approve (Recommended)**, **Revise** (the user writes notes under
+   "Other"), or **Cancel**.
 3. **Revise**: send the user's notes to the planner (`orchestration send`
    to its dispatch), wait for its report, run `plan-check`, then ask again.
    The gate stays pending through any number of revisions.
@@ -161,6 +167,13 @@ The planner's session is released when the plan is approved.
 
 - Do not edit product code or the plan. Every change goes through a role.
 - Questions the plan cannot answer go to the user, word for word.
+- **Ask with options, not typed keywords.** Every question to the user,
+  including approvals, uses your harness's structured question tool
+  (`AskUserQuestion` in Claude Code), so the user picks instead of typing.
+  Put your recommendation first, marked "(Recommended)"; the user can
+  always answer in their own words with "Other". Only when your harness has
+  no such tool, ask with a short numbered list the user can answer by
+  number.
 - The only routine stop is plan approval. Also stop for: plan changes,
   merge conflicts that need a design choice, review failures, and features
   left out of a merge.

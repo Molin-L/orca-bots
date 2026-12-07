@@ -55,6 +55,9 @@ CONFIG_DIR = Path(os.environ.get(
     "MOLIN_ORCA_PLUGINS_CONFIG_DIR",
     Path.home() / ".config" / "molin-orca-plugins"))
 CONFIG_FILE = CONFIG_DIR / "imple-swarm.json"
+PLAN_SWARM_STATE = Path(os.environ.get(
+    "PLAN_SWARM_STATE_DIR",
+    Path.home() / ".local" / "state" / "molin-orca-plugins" / "plan-swarm"))
 PROFILE = "imple-swarm"                 # use_profile() switches these for plan-swarm
 SCRIPT = Path(__file__).resolve()       # the CLI that {{SWARM}} in briefs points at
 STATE_ROOT = Path(os.environ.get(
@@ -373,6 +376,13 @@ def cmd_init(a):
     if not branch and not a.dry_run:
         die("run init from a workspace on a branch (not detached HEAD)")
     plan = None
+    if getattr(a, "from_plan_swarm", None):
+        src = PLAN_SWARM_STATE / a.from_plan_swarm
+        pe = read_json(src / "epic.json")
+        if pe.get("phase") != "handed_off":
+            die(f"plan-swarm {a.from_plan_swarm} is {pe.get('phase')}; it must finish "
+                "with `handoff` first")
+        a.plan = str(src / "imple-plan.json")
     if getattr(a, "plan", None):  # a plan handed over by plan-swarm
         plan = read_json(a.plan)
         errors, _, _ = check_plan(plan)
@@ -386,6 +396,8 @@ def cmd_init(a):
         "branch": branch, "base_commit": git("rev-parse", "HEAD", cwd=cwd),
         "run": extract_id(res, "run", a.dry_run, "<run-id>"),
         "config": load_config(),
+        "plan_source": getattr(a, "from_plan_swarm", None) and
+        f"plan-swarm:{a.from_plan_swarm}",
     })
     for sub in ("features", "briefs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
@@ -397,6 +409,21 @@ def cmd_init(a):
         print(f"plan handed over from {a.plan}; skip the planner and go to the gate",
               file=sys.stderr)
     print(d)
+
+
+def cmd_plans(a):
+    """Finished plan-swarm runs (accepted ADR + plan) for this repo."""
+    ws = git("rev-parse", "--show-toplevel") or os.getcwd()
+    rows = []
+    for d in sorted(PLAN_SWARM_STATE.glob("*/epic.json")) if PLAN_SWARM_STATE.exists() else []:
+        e = read_json(d)
+        if e.get("phase") != "handed_off" or (not a.all and e.get("workspace") != ws):
+            continue
+        rows.append(e)
+        print(f"{e['epic']:<24} {e.get('title', ''):<40} ADR {e.get('adr')} · "
+              f"branch {e.get('branch')} · handed off {e.get('handed_off', '')[:16]}")
+    if not rows:
+        print("no finished plan-swarm plans" + ("" if a.all else f" for {ws}"))
 
 
 def use_profile(name, launch_roles, default_config, role_dir, script):
@@ -507,7 +534,9 @@ def feature_assignment(plan, fid):
     return (f"Feature `{fid}` (phase `{ph.get('id')}`) of epic `{plan.get('epic')}`.\n\n"
             f"Epic goal: {plan.get('goal')}\n\n"
             f"Project check command: `{plan.get('check_command') or 'none named'}`\n\n"
-            f"Feature, from the approved plan:\n\n```json\n{json.dumps(f, indent=2)}\n```\n\n"
+            + (f"Accepted ADR behind this plan: `{plan['adr']}` (in the repo). Read "
+               "it; where the plan is silent, the ADR decides.\n\n" if plan.get("adr") else "")
+            + f"Feature, from the approved plan:\n\n```json\n{json.dumps(f, indent=2)}\n```\n\n"
             f"Decisions it relies on:\n\n```json\n{json.dumps(decisions, indent=2)}\n```\n")
 
 
@@ -1121,6 +1150,10 @@ def main():
     c = cmd("init", cmd_init, dry=True)
     c.add_argument("--title")
     c.add_argument("--plan", help="plan.json handed over by plan-swarm")
+    c.add_argument("--from-plan-swarm", metavar="SLUG",
+                   help="take the plan of a finished plan-swarm run")
+    c = cmd("plans", cmd_plans, epic=False)
+    c.add_argument("--all", action="store_true", help="all repos, not just this one")
     cmd("plan-check", cmd_plan_check).add_argument("--plan")
     cmd("gate", cmd_gate, dry=True)
     cmd("approve", cmd_approve, dry=True).add_argument(
