@@ -35,7 +35,9 @@ heredocs.
    `orchestration` + `orca-cli` skills for each harness. A missing skill is
    fixed with `orca skills install --skill orchestration --skill orca-cli`.
 2. `SWARM config show`. Show the user the role table: harness, model,
-   effort, mode, and the exact command line for each role. Say plainly that
+   effort, mode, and the exact command line for each role. The
+   `coordinator` row applies only to sessions opened with `SWARM start`.
+   If that row's harness or model differs from yours, say so. Say plainly that
    roles run in **yolo** mode (no permission prompts) unless the config
    says otherwise. The config format is in `references/config.md`.
 

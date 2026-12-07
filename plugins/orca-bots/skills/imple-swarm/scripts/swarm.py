@@ -5,6 +5,7 @@ Stdlib only (Python 3.9+). The coordinator (the session running the skill)
 drives this; roles call `gap` and `review`. Subcommands:
 
   config init|show|argv ROLE    per-role harness config
+  start --request TEXT          open a coordinator session in Orca
   doctor                        check orca, harness CLIs, Orca skills
   init --epic SLUG              state dir + Orca Run for the epic
   plan-check --epic SLUG        validate plan.json, print parallel groups
@@ -33,7 +34,8 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 ROLE_DIR = SKILL_DIR / "references" / "roles"
-ROLES = ("planner", "implementor", "reviewer")
+ROLES = ("planner", "implementor", "reviewer")          # launched by swarm.py
+CONFIG_ROLES = ("coordinator",) + ROLES                 # coordinator: `start`
 HARNESSES = {"claude": "claude", "codex": "codex", "agy": "agy"}
 # Where each harness reads global Agent Skills (orca skills install links here).
 SKILL_HOMES = {
@@ -59,13 +61,14 @@ DEFAULT_CONFIG = {
             "effort: low|medium|high|xhigh|max or null. mode: yolo | default | "
             "a harness-native mode (claude --permission-mode, agy --mode, "
             "codex --ask-for-approval). extra_args: appended verbatim. "
-            "The coordinator is the session you run the skill in.",
-    "defaults": {"harness": "claude", "model": None, "effort": None,
+            "coordinator is used by `swarm.py start`.",
+    "defaults": {"harness": "claude", "model": "opus", "effort": "high",
                  "mode": "yolo", "extra_args": []},
     "roles": {
-        "planner": {"effort": "high"},
-        "implementor": {"effort": "medium"},
-        "reviewer": {"effort": "high"},
+        "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
+        "planner": {"harness": "claude", "model": "opus", "effort": "high"},
+        "implementor": {"harness": "claude", "model": "opus", "effort": "medium"},
+        "reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
     "limits": {"max_review_rounds": 3, "max_parallel_features": 4},
 }
@@ -126,8 +129,8 @@ def load_config():
 
 
 def role_settings(cfg, role):
-    if role not in ROLES:
-        die(f"unknown role {role!r}; roles: {', '.join(ROLES)}")
+    if role not in CONFIG_ROLES:
+        die(f"unknown role {role!r}; roles: {', '.join(CONFIG_ROLES)}")
     merged = dict(DEFAULT_CONFIG["defaults"])
     merged.update({k: v for k, v in cfg["defaults"].items() if v is not None})
     merged.update(cfg["roles"].get(role) or {})
@@ -137,7 +140,7 @@ def role_settings(cfg, role):
     return merged
 
 
-def harness_argv(s):
+def harness_argv(s, prompt=None):
     h, model, effort, mode = s["harness"], s.get("model"), s.get("effort"), s.get("mode")
     argv = [HARNESSES[h]]
     if model:
@@ -152,7 +155,10 @@ def harness_argv(s):
     elif mode and mode != "default":
         argv += [{"claude": "--permission-mode", "codex": "--ask-for-approval",
                   "agy": "--mode"}[h], mode]
-    return argv + list(s.get("extra_args") or [])
+    argv += list(s.get("extra_args") or [])
+    if prompt:  # initial interactive prompt
+        argv += (["--prompt-interactive", prompt] if h == "agy" else [prompt])
+    return argv
 
 
 def cmd_config(a):
@@ -172,7 +178,7 @@ def cmd_config(a):
     src = CONFIG_FILE if CONFIG_FILE.exists() else "(built-in defaults; run `config init`)"
     print(f"config: {src}")
     print(f"{'role':<12} {'harness':<7} {'model':<22} {'effort':<7} {'mode':<8} command")
-    for r in ROLES:
+    for r in CONFIG_ROLES:
         s = role_settings(cfg, r)
         print(f"{r:<12} {s['harness']:<7} {str(s.get('model') or '-'):<22} "
               f"{str(s.get('effort') or '-'):<7} {str(s.get('mode') or '-'):<8} "
@@ -199,7 +205,7 @@ def cmd_doctor(a):
          "running inside an Orca session", "run the coordinator from an Orca chat or terminal")
     line(CONFIG_FILE.exists(), f"config {CONFIG_FILE}",
          f"python3 {Path(__file__).resolve()} config init")
-    harnesses = sorted({role_settings(cfg, r)["harness"] for r in ROLES} | {"claude"})
+    harnesses = sorted({role_settings(cfg, r)["harness"] for r in CONFIG_ROLES})
     for h in harnesses:
         line(shutil.which(HARNESSES[h]) is not None, f"{h}: `{HARNESSES[h]}` on PATH")
         for sk in REQUIRED_ORCA_SKILLS:
@@ -255,6 +261,21 @@ def extract_id(res, kind, dry, placeholder):
     if not hit:
         die(f"could not find a {kind} id in Orca's reply: {json.dumps(res)[:400]}")
     return hit
+
+
+def cmd_start(a):
+    """Open a coordinator session in Orca with the configured harness."""
+    req = a.request
+    if req.startswith("@"):
+        req = Path(req[1:]).read_text()
+    s = role_settings(load_config(), "coordinator")
+    prompt = ("Use the imple-swarm skill: you are the coordinator. "
+              f"Epic:\n\n{req.strip()}")
+    argv = shlex.join(harness_argv(s, prompt))
+    res = orca(["terminal", "create", "--worktree", a.worktree, "--title",
+                "imple-swarm: coordinator", "--command", argv, "--focus"], a.dry_run)
+    print(json.dumps({"coordinator": s, "terminal": find_key(res, "handle"),
+                      "command": argv, "dry_run": a.dry_run}, indent=2))
 
 
 # ---------------------------------------------------------------- state
@@ -873,6 +894,9 @@ def main():
     c.add_argument("role", nargs="?")
     c.add_argument("--force", action="store_true")
     cmd("doctor", cmd_doctor, epic=False)
+    c = cmd("start", cmd_start, epic=False, dry=True)
+    c.add_argument("--request", required=True, help="the epic, in your words, or @file")
+    c.add_argument("--worktree", default="current")
     cmd("init", cmd_init, dry=True).add_argument("--title")
     cmd("plan-check", cmd_plan_check).add_argument("--plan")
     cmd("gate", cmd_gate, dry=True)

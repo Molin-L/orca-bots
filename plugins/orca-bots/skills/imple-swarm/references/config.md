@@ -16,22 +16,31 @@ File: `~/.config/molin-orca-plugins/imple-swarm.json`. Override the
 directory with `MOLIN_ORCA_PLUGINS_CONFIG_DIR`. Create it with
 `swarm.py config init`; inspect the result with `swarm.py config show`.
 
+Defaults written by `config init`:
+
 ```json
 {
-  "defaults": {"harness": "claude", "model": null, "effort": null,
+  "defaults": {"harness": "claude", "model": "opus", "effort": "high",
                "mode": "yolo", "extra_args": []},
   "roles": {
-    "planner":     {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
-    "implementor": {"harness": "codex", "effort": "medium"},
-    "reviewer":    {"harness": "claude", "effort": "high"}
+    "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
+    "planner":     {"harness": "claude", "model": "opus", "effort": "high"},
+    "implementor": {"harness": "claude", "model": "opus", "effort": "medium"},
+    "reviewer":    {"harness": "agy", "model": "gemini-4-neon", "effort": "high"}
   },
   "limits": {"max_review_rounds": 3, "max_parallel_features": 4}
 }
 ```
 
-The coordinator is not in the config: it is the session you run the skill
-in. Each role takes `defaults`, then its own keys on top. `null` means the
-harness's own default.
+Each role takes `defaults`, then its own keys on top. `null` means the
+harness's own default. `opus` is Claude Code's alias for the latest Opus.
+Pin a full id such as `claude-opus-5-5` for reproducible runs.
+
+The `coordinator` entry applies when you open the coordinator with
+`swarm.py start --request "<epic>"`. That opens an Orca terminal running
+the configured harness with the skill prompt. If you instead run
+`/imple-swarm` in a session you already have open, that session is the
+coordinator, whatever its harness.
 
 | Key | Values |
 |---|---|
