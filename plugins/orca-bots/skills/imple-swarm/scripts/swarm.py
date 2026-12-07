@@ -55,6 +55,8 @@ CONFIG_DIR = Path(os.environ.get(
     "MOLIN_ORCA_PLUGINS_CONFIG_DIR",
     Path.home() / ".config" / "molin-orca-plugins"))
 CONFIG_FILE = CONFIG_DIR / "imple-swarm.json"
+PROFILE = "imple-swarm"                 # use_profile() switches these for plan-swarm
+SCRIPT = Path(__file__).resolve()       # the CLI that {{SWARM}} in briefs points at
 STATE_ROOT = Path(os.environ.get(
     "IMPLE_SWARM_STATE_DIR",
     Path.home() / ".local" / "state" / "molin-orca-plugins" / "imple-swarm"))
@@ -232,7 +234,7 @@ def cmd_doctor(a):
     line(bool(os.environ.get("ORCA_APP_VERSION") or os.environ.get("ORCA_CLI_COMMAND")),
          "running inside an Orca session", "run the coordinator from an Orca chat or terminal")
     line(CONFIG_FILE.exists(), f"config {CONFIG_FILE}",
-         f"python3 {Path(__file__).resolve()} config init")
+         f"python3 {SCRIPT} config init")
     harnesses = sorted({role_settings(cfg, r)["harness"] for r in CONFIG_ROLES})
     for h in harnesses:
         line(shutil.which(HARNESSES[h]) is not None, f"{h}: `{HARNESSES[h]}` on PATH")
@@ -302,8 +304,8 @@ def cmd_start(a):
     if req.startswith("@"):
         req = Path(req[1:]).read_text()
     s = role_settings(load_config(), "coordinator")
-    prompt = ("Use the imple-swarm skill: you are the coordinator. "
-              f"Epic:\n\n{req.strip()}")
+    prompt = (f"Use the {PROFILE} skill: you are the coordinator. "
+              f"Request:\n\n{req.strip()}")
     if s.get("surface", "chat") == "chat":
         argv = launch_desc(s)
         res = orca(["agent", "launch", *chat_args(s), "--surface", "chat",
@@ -370,8 +372,14 @@ def cmd_init(a):
     branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=cwd)
     if not branch and not a.dry_run:
         die("run init from a workspace on a branch (not detached HEAD)")
+    plan = None
+    if getattr(a, "plan", None):  # a plan handed over by plan-swarm
+        plan = read_json(a.plan)
+        errors, _, _ = check_plan(plan)
+        if errors:
+            die("handed-over plan fails plan-check: " + "; ".join(errors))
     res = orca(["orchestration", "run-create", "--objective",
-                f"imple-swarm {a.epic}: {a.title or a.epic}"], a.dry_run)
+                f"{PROFILE} {a.epic}: {a.title or a.epic}"], a.dry_run)
     write_json(d / "epic.json", {
         "epic": a.epic, "title": a.title or a.epic, "created": now(),
         "workspace": git("rev-parse", "--show-toplevel", cwd=cwd) or cwd,
@@ -381,7 +389,28 @@ def cmd_init(a):
     })
     for sub in ("features", "briefs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
+    if plan is not None:
+        write_json(d / "plan.json", plan)
+        md = Path(a.plan).with_suffix(".md")
+        if md.exists():
+            (d / "plan.md").write_text(md.read_text())
+        print(f"plan handed over from {a.plan}; skip the planner and go to the gate",
+              file=sys.stderr)
     print(d)
+
+
+def use_profile(name, launch_roles, default_config, role_dir, script):
+    """Run this launcher for another swarm (plan-swarm): its own config file,
+    state root, roles and briefs; same Orca launch, trust and cleanup code."""
+    global PROFILE, ROLES, CONFIG_ROLES, DEFAULT_CONFIG, ROLE_DIR, SCRIPT
+    global CONFIG_FILE, STATE_ROOT
+    PROFILE, ROLES = name, tuple(launch_roles)
+    CONFIG_ROLES = ("coordinator",) + ROLES
+    DEFAULT_CONFIG, ROLE_DIR, SCRIPT = default_config, Path(role_dir), Path(script)
+    CONFIG_FILE = CONFIG_DIR / f"{name}.json"
+    STATE_ROOT = Path(os.environ.get(
+        f"{name.upper().replace('-', '_')}_STATE_DIR",
+        Path.home() / ".local" / "state" / "molin-orca-plugins" / name))
 
 
 # ---------------------------------------------------------------- plan
@@ -460,11 +489,13 @@ def render(role, epic, feature, assignment):
     tmpl = (ROLE_DIR / f"{role}.md").read_text()
     cfg = load_config()
     for k, v in {
-        "{{SWARM}}": f"python3 {shlex.quote(str(Path(__file__).resolve()))}",
+        "{{SWARM}}": f"python3 {shlex.quote(str(SCRIPT))}",
+        "{{IMPLE_SWARM}}": f"python3 {shlex.quote(str(Path(__file__).resolve()))}",
         "{{STATE}}": str(state_dir(epic)),
         "{{EPIC}}": epic,
         "{{FEATURE}}": feature or "-",
-        "{{MAX_REVIEW_ROUNDS}}": str(cfg["limits"]["max_review_rounds"]),
+        "{{MAX_REVIEW_ROUNDS}}": str(cfg["limits"].get("max_review_rounds", "-")),
+        "{{MAX_ROUNDS}}": str(cfg["limits"].get("max_rounds", "-")),
     }.items():
         tmpl = tmpl.replace(k, v)
     return f"{tmpl.rstrip()}\n\n---\n\n# Your assignment\n\n{assignment.strip()}\n"
@@ -1087,7 +1118,9 @@ def main():
     c = cmd("start", cmd_start, epic=False, dry=True)
     c.add_argument("--request", required=True, help="the epic, in your words, or @file")
     c.add_argument("--worktree", default="current")
-    cmd("init", cmd_init, dry=True).add_argument("--title")
+    c = cmd("init", cmd_init, dry=True)
+    c.add_argument("--title")
+    c.add_argument("--plan", help="plan.json handed over by plan-swarm")
     cmd("plan-check", cmd_plan_check).add_argument("--plan")
     cmd("gate", cmd_gate, dry=True)
     cmd("approve", cmd_approve, dry=True).add_argument(

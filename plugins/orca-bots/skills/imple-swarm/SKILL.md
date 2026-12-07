@@ -46,6 +46,10 @@ heredocs.
 1. From the epic's workspace, on the branch the work should land on, run
    `SWARM init --epic <slug> --title "<title>"`. This creates the state dir
    and an Orca Run for the epic. That branch is the **epic branch**.
+   **Handed-over plan:** if the user brings a plan from plan-swarm (an
+   accepted ADR plus `imple-plan.json`), add `--plan <path>` to `init`. The
+   plan is validated and copied in. Skip steps 2–4 and go straight to
+   section 2: the user still approves it at the gate.
 2. Write the user's request (plus any links or docs they gave) to a file,
    then run `SWARM launch planner --epic <slug> --spec-file <file>`. End
    your turn.
