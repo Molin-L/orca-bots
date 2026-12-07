@@ -17,7 +17,9 @@ drives this; roles call `gap` and `review`. Subcommands:
   review --epic --feature       record one review round (reviewer calls this)
   gap --epic --feature ...      record a plan-vs-environment gap
   feature-status ...            set blocked / abandoned / accepted by hand
-  merge --epic --phase P        merge passed features, unblock the next phase
+  merge --epic --phase P        merge passed features, unblock the next phase,
+                                then clean up the merged features
+  cleanup --epic [--feature F]  release sessions, remove worktrees + dev envs
   status --epic SLUG            one line per feature
   report --epic SLUG            write report.md
 """
@@ -37,6 +39,8 @@ ROLE_DIR = SKILL_DIR / "references" / "roles"
 ROLES = ("planner", "implementor", "reviewer")          # launched by swarm.py
 CONFIG_ROLES = ("coordinator",) + ROLES                 # coordinator: `start`
 HARNESSES = {"claude": "claude", "codex": "codex", "agy": "agy"}
+ORCA_AGENT = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+SURFACES = ("chat", "terminal")
 # Where each harness reads global Agent Skills (orca skills install links here).
 SKILL_HOMES = {
     "claude": Path.home() / ".claude" / "skills",
@@ -60,17 +64,20 @@ DEFAULT_CONFIG = {
             "model: provider model id or null for the harness default. "
             "effort: low|medium|high|xhigh|max or null. mode: yolo | default | "
             "a harness-native mode (claude --permission-mode, agy --mode, "
-            "codex --ask-for-approval). extra_args: appended verbatim. "
+            "codex --ask-for-approval). surface: chat (Orca launches the agent and "
+            "picks permissions) | terminal (swarm launches the CLI; mode applies). "
+            "extra_args: appended verbatim. "
             "coordinator is used by `swarm.py start`.",
     "defaults": {"harness": "claude", "model": "opus", "effort": "high",
-                 "mode": "yolo", "extra_args": []},
+                 "surface": "chat", "mode": "yolo", "extra_args": []},
     "roles": {
         "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
         "planner": {"harness": "claude", "model": "opus", "effort": "high"},
         "implementor": {"harness": "claude", "model": "opus", "effort": "medium"},
         "reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
-    "limits": {"max_review_rounds": 3, "max_parallel_features": 4},
+    "limits": {"max_review_rounds": 3, "max_parallel_features": 4,
+               "auto_trust_swarm_folders": True},
 }
 
 
@@ -134,6 +141,8 @@ def role_settings(cfg, role):
     merged = dict(DEFAULT_CONFIG["defaults"])
     merged.update({k: v for k, v in cfg["defaults"].items() if v is not None})
     merged.update(cfg["roles"].get(role) or {})
+    if merged.get("surface", "chat") not in SURFACES:
+        die(f"role {role}: surface {merged['surface']!r} not one of {SURFACES}")
     if merged["harness"] not in HARNESSES:
         die(f"role {role}: harness {merged['harness']!r} not one of "
             f"{', '.join(HARNESSES)}")
@@ -161,6 +170,23 @@ def harness_argv(s, prompt=None):
     return argv
 
 
+def chat_args(s):
+    """Orca's own launch flags for a chat-surface role. Orca picks the
+    permission mode for chats; `mode` applies to terminal roles only."""
+    args = ["--agent", ORCA_AGENT[s["harness"]]]
+    if s.get("model"):
+        args += ["--model", s["model"]]
+        if s.get("effort"):
+            args += ["--effort", s["effort"]]
+    return args
+
+
+def launch_desc(s):
+    if s.get("surface", "chat") == "chat":
+        return "orca chat: " + shlex.join(chat_args(s))
+    return "terminal: " + shlex.join(harness_argv(s))
+
+
 def cmd_config(a):
     if a.action == "init":
         if CONFIG_FILE.exists() and not a.force:
@@ -177,12 +203,14 @@ def cmd_config(a):
         return
     src = CONFIG_FILE if CONFIG_FILE.exists() else "(built-in defaults; run `config init`)"
     print(f"config: {src}")
-    print(f"{'role':<12} {'harness':<7} {'model':<22} {'effort':<7} {'mode':<8} command")
+    print(f"{'role':<12} {'harness':<7} {'model':<16} {'effort':<7} {'surface':<9} "
+          f"{'mode':<8} launch")
     for r in CONFIG_ROLES:
         s = role_settings(cfg, r)
-        print(f"{r:<12} {s['harness']:<7} {str(s.get('model') or '-'):<22} "
-              f"{str(s.get('effort') or '-'):<7} {str(s.get('mode') or '-'):<8} "
-              f"{shlex.join(harness_argv(s))}")
+        print(f"{r:<12} {s['harness']:<7} {str(s.get('model') or '-'):<16} "
+              f"{str(s.get('effort') or '-'):<7} {s.get('surface', 'chat'):<9} "
+              f"{str(s.get('mode') or '-') if s.get('surface') == 'terminal' else '(orca)':<8} "
+              f"{launch_desc(s)}")
     print(f"limits: {json.dumps(cfg['limits'])}")
 
 
@@ -218,12 +246,17 @@ def cmd_doctor(a):
 
 # ---------------------------------------------------------------- orca
 
-def orca(args, dry=False):
+def orca(args, dry=False, allow_fail=False):
     cmd = ["orca", *args, "--environment", "local", "--json"]
     print("+ " + shlex.join(cmd), file=sys.stderr)
     if dry:
         return {}
     r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 and allow_fail:
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            pass
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         die(f"`orca {' '.join(args[:2])}` failed (exit {r.returncode}). Do not "
@@ -271,11 +304,16 @@ def cmd_start(a):
     s = role_settings(load_config(), "coordinator")
     prompt = ("Use the imple-swarm skill: you are the coordinator. "
               f"Epic:\n\n{req.strip()}")
-    argv = shlex.join(harness_argv(s, prompt))
-    res = orca(["terminal", "create", "--worktree", a.worktree, "--title",
-                "imple-swarm: coordinator", "--command", argv, "--focus"], a.dry_run)
-    print(json.dumps({"coordinator": s, "terminal": find_key(res, "handle"),
-                      "command": argv, "dry_run": a.dry_run}, indent=2))
+    if s.get("surface", "chat") == "chat":
+        argv = launch_desc(s)
+        res = orca(["agent", "launch", *chat_args(s), "--surface", "chat",
+                    "--worktree", a.worktree, "--prompt", prompt, "--focus"], a.dry_run)
+    else:
+        argv = shlex.join(harness_argv(s, prompt))
+        res = orca(["terminal", "create", "--worktree", a.worktree, "--title",
+                    "imple-swarm: coordinator", "--command", argv, "--focus"], a.dry_run)
+    print(json.dumps({"coordinator": s, "launch": argv, "dry_run": a.dry_run,
+                      "receipt": res}, indent=2))
 
 
 # ---------------------------------------------------------------- state
@@ -526,6 +564,8 @@ def cmd_approve(a):
         write_json(d / "tasks.json", tasks)
     print(json.dumps(tasks, indent=2))
     print("plan approved; phase 1 implement tasks are ready", file=sys.stderr)
+    for l in launches_for(a.epic, f"{a.epic}: plan"):  # planner is done
+        release(l, a.dry_run)
 
 
 def cmd_ready(a):
@@ -557,10 +597,75 @@ def cmd_ready(a):
 
 # ---------------------------------------------------------------- launch
 
+TRUST_YES = "Yes, I trust this folder"
+
+
+def trust_selected(text):
+    return any(re.match(r"\s*[❯>›]\s*" + re.escape(TRUST_YES), ln)
+               for ln in text.splitlines())
+
+
+def screen(handle):
+    r = subprocess.run(["orca", "terminal", "read", "--terminal", handle, "--screen",
+                        "--environment", "local"], capture_output=True, text=True)
+    return r.stdout
+
+
+def wait_ready(handle, harness, worktree, epic, dry, timeout_ms):
+    """Wait for the agent TUI. Claude Code asks once per new folder whether
+    to trust it, and yolo mode does not skip that prompt. Accept it only for
+    folders this swarm owns: the epic workspace and worktrees it created."""
+    wait = ["terminal", "wait", "--terminal", handle, "--for", "tui-idle",
+            "--timeout-ms", str(timeout_ms)]
+    res = orca(wait, dry, allow_fail=True)
+    if dry:
+        return
+    w = (res.get("result") or {}).get("wait") or {}
+    if w.get("satisfied"):
+        return
+    reason = w.get("blockedReason")
+    path = worktree[5:] if worktree.startswith("path:") else worktree
+    owned = path == epic["workspace"] or Path(path).name.startswith(epic["epic"] + "-")
+    auto = load_config()["limits"].get("auto_trust_swarm_folders", True)
+    if reason == "agent-trust-workspace" and owned and auto:
+        # Claude lists "No, exit" first; agy lists "Yes" first. Select Yes,
+        # check the screen shows it selected, then confirm.
+        if not trust_selected(screen(handle)):
+            orca(["terminal", "send", "--terminal", handle, "--text", "\x1b[B"])
+        if not trust_selected(screen(handle)):
+            die(f"trust prompt in {handle} did not select '{TRUST_YES}'; answer it "
+                "in Orca, then rerun worker-start by hand", code=1)
+        orca(["terminal", "send", "--terminal", handle, "--enter", "--text", ""])
+        print(f"swarm: trusted {path} for {harness} (swarm-owned folder)",
+              file=sys.stderr)
+        res = orca(wait, allow_fail=True)
+        if ((res.get("result") or {}).get("wait") or {}).get("satisfied"):
+            return
+        w = (res.get("result") or {}).get("wait") or {}
+        reason = w.get("blockedReason")
+    sys.stderr.write(json.dumps(res, indent=2) + "\n")
+    die(f"agent in {handle} is not ready (blocked: {reason or w.get('status')}). "
+        "Answer it in Orca, then dispatch by hand with `orca orchestration "
+        f"worker-start --terminal {handle} ...`", code=1)
+
+
 def start_role(role, epic, title, worktree, dry, task=None, spec_file=None,
                parent=None, keep_open=False, timeout_ms=120000):
     e = read_json(state_dir(epic) / "epic.json")
     s = role_settings(load_config(), role)
+    ws = ["orchestration", "worker-start", "--run", e["run"]]
+    ws += ["--task", task] if task else ["--spec-file", str(spec_file),
+                                         "--task-title", title]
+    if parent:
+        ws += ["--parent", parent]
+    if keep_open:
+        ws.append("--keep-open")
+    if s.get("surface", "chat") == "chat":
+        # Orca starts the agent itself, as a chat when its setting allows.
+        argv, handle = launch_desc(s), None
+        receipt = orca(ws + ["--worktree", worktree, *chat_args(s)], dry)
+        return log_launch(epic, role, title, s, argv, worktree, handle, receipt,
+                          task, dry)
     argv = shlex.join(harness_argv(s))
     targs = ["terminal", "create", "--worktree", worktree, "--title", title,
              "--command", argv]
@@ -569,18 +674,15 @@ def start_role(role, epic, title, worktree, dry, task=None, spec_file=None,
     handle = find_key(orca(targs, dry), "handle") or ("<terminal>" if dry else None)
     if not handle:
         die("terminal create returned no handle")
-    orca(["terminal", "wait", "--terminal", handle, "--for", "tui-idle",
-          "--timeout-ms", str(timeout_ms)], dry)
-    ws = ["orchestration", "worker-start", "--terminal", handle, "--run", e["run"]]
-    ws += ["--task", task] if task else ["--spec-file", str(spec_file),
-                                         "--task-title", title]
-    if parent:
-        ws += ["--parent", parent]
-    if keep_open:
-        ws.append("--keep-open")
-    receipt = orca(ws, dry)
+    wait_ready(handle, s["harness"], worktree, e, dry, timeout_ms)
+    receipt = orca(ws + ["--terminal", handle], dry)
+    return log_launch(epic, role, title, s, argv, worktree, handle, receipt, task, dry)
+
+
+def log_launch(epic, role, title, s, argv, worktree, handle, receipt, task, dry):
     out = {"at": now(), "role": role, "title": title, "harness": s, "command": argv,
-           "worktree": worktree, "terminal": handle,
+           "worktree": worktree, "terminal": handle or find_key(receipt, "terminal"),
+           "mode": find_key(receipt, "mode"),
            "dispatch": find_key(receipt, "dispatchId"),
            "task": task or find_key(receipt, "taskId"), "dry_run": dry}
     with open(state_dir(epic) / "launches.jsonl", "a") as fh:
@@ -596,8 +698,9 @@ def cmd_launch(a):
         if not a.spec_file:
             die("planner needs --spec-file with the user's request")
         brief = write_brief(a.epic, "planner", render("planner", a.epic, None, extra))
-        out = start_role("planner", a.epic, f"{a.epic}: plan", "current", a.dry_run,
-                         spec_file=brief, keep_open=True)
+        out = start_role("planner", a.epic, f"{a.epic}: plan",
+                         f"path:{epic['workspace']}", a.dry_run,
+                         spec_file=brief)
         print(json.dumps(out, indent=2))
         return
     if not a.feature:
@@ -781,6 +884,93 @@ def cmd_merge(a):
           + (f"; left out {', '.join(unsettled)}" if unsettled else ""),
           "--run", epic["run"]], a.dry_run)
     print(f"phase {a.phase} done; the next phase's implement tasks are ready")
+    if not a.keep_worktrees:
+        for f in ph["features"]:
+            if load_feature(a.epic, f["id"]).get("state") == "merged":
+                cleanup_feature(a.epic, f["id"], a.dry_run)
+
+
+# ---------------------------------------------------------------- cleanup
+
+def launches_for(epic, prefix):
+    return [l for l in load_jsonl(state_dir(epic) / "launches.jsonl")
+            if l.get("title", "").startswith(prefix) and l.get("dispatch")]
+
+
+def release(launch, dry):
+    """Close a settled worker's session. Orca releases chat workers itself;
+    for terminal-surface roles swarm created the terminal, so Orca keeps it
+    (`retained`) and swarm closes it."""
+    d = launch["dispatch"]
+    res = orca(["orchestration", "worker-release", "--dispatch", d], dry,
+               allow_fail=True)
+    state = find_key(res, "state") or find_key(res, "status") or (
+        "dry-run" if dry else "unknown")
+    handle = launch.get("terminal") or ""
+    surface = (launch.get("harness") or {}).get("surface")
+    ours = handle.startswith("term_") and surface != "chat"
+    if ours and state != "released":
+        cl = orca(["terminal", "close", "--terminal", handle], dry, allow_fail=True)
+        state += " → terminal closed" if (dry or cl.get("ok")) else \
+            " → terminal already gone"
+    print(f"  session {d}: {state}")
+    return dry or res.get("ok", False)
+
+
+def cleanup_feature(epic, fid, dry, force=False):
+    """Release the feature's sessions, then remove its worktree with the
+    repo's archive hooks (which tear down a per-workspace dev container or VM)
+    and its branch if Orca can prove it merged. Never fatal: what cannot be
+    removed is reported and left for the user."""
+    f = load_feature(epic, fid)
+    if f.get("cleaned"):
+        print(f"{fid}: already cleaned")
+        return True
+    print(f"{fid}: cleanup")
+    ok = all([release(l, dry) for l in launches_for(epic, f"{epic}/{fid}:")]
+             or [True])
+    wt = f.get("worktree")
+    if wt and (dry or Path(wt).exists()):
+        args = ["worktree", "rm", "--worktree", f"path:{wt}", "--run-hooks"]
+        if f.get("state") == "merged":
+            args.append("--delete-branch")
+        if force:
+            args.append("--force")
+        res = orca(args, dry, allow_fail=True)
+        if dry or res.get("ok"):
+            print(f"  worktree {wt}: removed"
+                  + (" (branch deleted if merged)" if f.get("state") == "merged" else
+                     " (branch kept)"))
+        else:
+            ok = False
+            print(f"  worktree {wt}: NOT removed: "
+                  f"{json.dumps(res.get('error') or res)[:300]}")
+    if ok and not dry:
+        save_feature(epic, fid, cleaned=now())
+    return ok
+
+
+def cmd_cleanup(a):
+    """Release the planner, and clean features that are done. Features that
+    failed review, are blocked or still active are kept for the user."""
+    epic = a.epic
+    plan = load_plan(epic)
+    fids = [a.feature] if a.feature else [f["id"] for ph in plan["phases"]
+                                          for f in ph["features"]]
+    if not a.feature:
+        for l in launches_for(epic, f"{epic}: plan"):
+            print("planner: cleanup")
+            release(l, a.dry_run)
+    kept = []
+    for fid in fids:
+        st = load_feature(epic, fid).get("state", "planned")
+        if st == "merged" or (st == "abandoned" and a.force):
+            cleanup_feature(epic, fid, a.dry_run, force=(st == "abandoned"))
+        else:
+            kept.append(f"{fid}={st}")
+    if kept:
+        print("kept for the user: " + ", ".join(kept)
+              + " (abandoned features need --force; their branch is kept)")
 
 
 # ---------------------------------------------------------------- report
@@ -923,6 +1113,12 @@ def main():
     c = cmd("merge", cmd_merge, dry=True)
     c.add_argument("--phase", required=True)
     c.add_argument("--accept-unmerged", action="store_true")
+    c.add_argument("--keep-worktrees", action="store_true",
+                   help="skip cleanup of the merged features")
+    c = cmd("cleanup", cmd_cleanup, dry=True)
+    c.add_argument("--feature")
+    c.add_argument("--force", action="store_true",
+                   help="also remove abandoned features (discards their worktree)")
     cmd("status", cmd_status)
     cmd("report", cmd_report).add_argument("--print", action="store_true")
 

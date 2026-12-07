@@ -21,7 +21,7 @@ Defaults written by `config init`:
 ```json
 {
   "defaults": {"harness": "claude", "model": "opus", "effort": "high",
-               "mode": "yolo", "extra_args": []},
+               "surface": "chat", "mode": "yolo", "extra_args": []},
   "roles": {
     "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
     "planner":     {"harness": "claude", "model": "opus", "effort": "high"},
@@ -47,7 +47,8 @@ coordinator, whatever its harness.
 | `harness` | `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI) |
 | `model` | a provider model id; `orca agent models --agent <claude\|codex\|antigravity>` lists them |
 | `effort` | `low` `medium` `high` `xhigh` `max` (codex receives it as `-c model_reasoning_effort=…`) |
-| `mode` | `yolo` (default), `default` (the harness prompts as usual), or a harness-native mode |
+| `surface` | `chat` (default; Orca launches the agent as a chat) or `terminal` (swarm launches the CLI) |
+| `mode` | terminal surface only: `yolo` (default), `default` (the harness prompts as usual), or a harness-native mode |
 | `extra_args` | extra CLI args, appended as given |
 
 | mode | claude | codex | agy |
@@ -64,22 +65,48 @@ A reviewer on a different harness or model from the implementor counts as
 **independent**. Only an independent reviewer can earn a feature a *high*
 trust rating.
 
-## How a role is launched
+## How a role is launched (`surface`)
 
-Orca's `--agent` launch cannot set a permission mode. So `swarm.py launch`
-starts the configured CLI in a terminal itself, then hands the task to that
-terminal:
+Each role has `"surface": "chat"` (default) or `"terminal"`.
 
-1. `orca worktree create --parent-worktree <epic workspace> --base-branch <epic branch>` (implementor only)
-2. `orca terminal create --worktree <…> --command "<harness argv>"`
-3. `orca terminal wait --for tui-idle`
-4. `orca orchestration worker-start --terminal <handle> --run <epic run>`,
-   with `--task <implement task>` for an implementor, or `--spec-file <brief>`
-   for the planner and reviewers
+**chat**: Orca starts the agent itself, as a chat view:
+`orca orchestration worker-start --agent <claude|codex|antigravity> --model <m> --effort <e> --worktree <…>`.
+Orca chooses the permission mode, so `mode` does not apply. A test chat worker
+ran shell commands with no approval prompt. Orca handles folder trust itself.
+
+**terminal**: swarm starts the CLI with the exact flags from the config, so
+`mode` (yolo) is guaranteed:
+
+1. `orca terminal create --worktree <…> --command "<harness argv>"`
+2. `orca terminal wait --for tui-idle`; a folder-trust prompt in a folder
+   the swarm owns (the epic workspace, or a worktree it created) is accepted
+   (`limits.auto_trust_swarm_folders`, default true)
+3. `orca orchestration worker-start --terminal <handle>`
+
+For implementors, both surfaces start with
+`orca worktree create --parent-worktree <epic workspace> --base-branch <epic branch>`.
 
 Add `--dry-run` to any `swarm.py` command that calls Orca to print the
 commands without running them. Every launch is logged to
 `<state>/launches.jsonl`.
+
+## Cleanup
+
+A merged feature is cleaned up as part of `merge`, and `cleanup` catches
+anything left at the end:
+
+| What | How |
+|---|---|
+| chat sessions | `orca orchestration worker-release --dispatch <id>` |
+| terminal sessions swarm started | `orca terminal close` (Orca keeps terminals it did not open) |
+| worktree, dev container or VM | `orca worktree rm --run-hooks` (the repo's archive hooks tear down per-workspace environments) |
+| branch | `--delete-branch`: Orca deletes it only if it can prove it is merged |
+
+The planner's session is released when the plan is approved. Features that
+failed review, are blocked, or are unfinished are never cleaned
+automatically. An abandoned feature is cleaned only with
+`cleanup --feature <F> --force`; its branch is kept. A failed archive hook
+stops that one removal. It is reported, not overridden.
 
 ## Orca task graph (`swarm.py gate` + `approve`)
 
@@ -116,7 +143,7 @@ plan.approved.json           the plan as approved
 tasks.json                   Orca task and gate ids
 briefs/                      every rendered brief, rework message, checkpoint spec
 launches.jsonl               every launch: role, harness, command, terminal, dispatch
-features/<F>/feature.json    state, worktree, branch, base commit, dispatch, harnesses
+features/<F>/feature.json    state, worktree, branch, base commit, dispatch, harnesses, cleaned
 features/<F>/gaps.jsonl      plan-vs-environment gaps and their resolution
 features/<F>/review-N.json   one file per review round
 report.md                    the final trust report

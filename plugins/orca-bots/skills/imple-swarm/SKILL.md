@@ -114,7 +114,17 @@ Record every answer with `SWARM gap … --by coordinator --resolution "…"`.
 `passed`, `accepted`, `abandoned` or `blocked`, run
 `SWARM merge --epic <slug> --phase <P>`. It merges `passed` and `accepted`
 branches into the epic branch with `--no-ff`, then completes the phase's
-checkpoint, which makes the next phase ready.
+checkpoint, which makes the next phase ready. Then it **cleans up** every
+merged feature:
+
+- releases its implementor and reviewer sessions
+- removes its worktree with the repo's archive hooks, which tear down a
+  per-workspace dev container or VM if the repo has one
+- deletes its branch if Orca can prove it is merged
+
+It prints what it removed. Anything it could not remove (for example,
+because an archive hook failed) it leaves in place and names; tell the user
+about it.
 
 - **Merge conflict:** the merge is aborted. Resolve it by hand only if it
   is mechanical; otherwise ask the user.
@@ -134,6 +144,14 @@ table. Then give a short reading of it:
 
 Give the report path, the epic branch and its head commit. Claim tests pass
 only where a review recorded the check.
+
+Then run `SWARM cleanup --epic <slug>`. It releases any session that is
+still open and removes the worktrees of merged features that were not
+cleaned yet. Features that failed review, are blocked, or are unfinished
+stay in place for the user to inspect; say which ones and where they are.
+For a feature the user abandoned, remove it only when they confirm, with
+`--feature <F> --force`. Its worktree is discarded and its branch is kept.
+The planner's session is released when the plan is approved.
 
 ## Rules
 
