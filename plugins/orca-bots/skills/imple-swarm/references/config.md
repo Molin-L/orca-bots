@@ -44,18 +44,18 @@ coordinator, whatever its harness.
 
 | Key | Values |
 |---|---|
-| `harness` | `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI) |
-| `model` | a provider model id; `orca agent models --agent <claude\|codex\|antigravity>` lists them |
-| `effort` | `low` `medium` `high` `xhigh` `max` (codex receives it as `-c model_reasoning_effort=…`) |
+| `harness` | `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI), `pi` (pi coding agent) |
+| `model` | a provider model id; `orca agent models --agent <claude\|codex\|antigravity\|pi>` lists them; pi takes `provider/id` |
+| `effort` | `low` `medium` `high` `xhigh` `max` (codex receives it as `-c model_reasoning_effort=…`, pi as `--thinking …`, which also takes `off` and `minimal`) |
 | `surface` | `chat` (default; Orca launches the agent as a chat) or `terminal` (swarm launches the CLI) |
 | `mode` | terminal surface only: `yolo` (default), `default` (the harness prompts as usual), or a harness-native mode |
-| `extra_args` | extra CLI args, appended as given |
+| `start_args` | extra CLI flags for the harness, appended as given: a list (`["-e", "~/x.ts"]`), or `{harness: list}` so `defaults` can hold flags for each harness. **Terminal surface only**: Orca's chat launch takes no CLI flags, and `config show` names any it ignores. `extra_args`, the old name, still works |
 
-| mode | claude | codex | agy |
-|---|---|---|---|
-| `yolo` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` |
-| `default` | none | none | none |
-| other | `--permission-mode <m>` | `--ask-for-approval <m>` | `--mode <m>` |
+| mode | claude | codex | agy | pi |
+|---|---|---|---|---|
+| `yolo` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--dangerously-skip-permissions` | `--approve` (pi never asks before acting; this only trusts project files) |
+| `default` | none | none | none | none |
+| other | `--permission-mode <m>` | `--ask-for-approval <m>` | `--mode <m>` | refused: pi has no permission modes |
 
 In yolo mode, no role asks before running commands or editing files. The
 safeguards are the plan gate, the review loop, and the coordinator's
@@ -70,7 +70,7 @@ trust rating.
 Each role has `"surface": "chat"` (default) or `"terminal"`.
 
 **chat**: Orca starts the agent itself, as a chat view:
-`orca orchestration worker-start --agent <claude|codex|antigravity> --model <m> --effort <e> --worktree <…>`.
+`orca orchestration worker-start --agent <claude|codex|antigravity|pi> --model <m> --effort <e> --worktree <…>`.
 Orca chooses the permission mode, so `mode` does not apply. A test chat worker
 ran shell commands with no approval prompt. Orca handles folder trust itself.
 

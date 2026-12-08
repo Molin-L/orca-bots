@@ -38,14 +38,16 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 ROLE_DIR = SKILL_DIR / "references" / "roles"
 ROLES = ("planner", "implementor", "reviewer")          # launched by swarm.py
 CONFIG_ROLES = ("coordinator",) + ROLES                 # coordinator: `start`
-HARNESSES = {"claude": "claude", "codex": "codex", "agy": "agy"}
-ORCA_AGENT = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+HARNESSES = {"claude": "claude", "codex": "codex", "agy": "agy", "pi": "pi"}
+ORCA_AGENT = {"claude": "claude", "codex": "codex", "agy": "antigravity",
+              "pi": "pi"}
 SURFACES = ("chat", "terminal")
 # Where each harness reads global Agent Skills (orca skills install links here).
 SKILL_HOMES = {
     "claude": Path.home() / ".claude" / "skills",
     "codex": Path.home() / ".agents" / "skills",
     "agy": Path.home() / ".gemini" / "config" / "skills",
+    "pi": Path.home() / ".agents" / "skills",
 }
 REQUIRED_ORCA_SKILLS = ("orchestration", "orca-cli")
 VERDICTS = ("pass", "changes_requested", "fail")
@@ -65,16 +67,18 @@ STATE_ROOT = Path(os.environ.get(
     Path.home() / ".local" / "state" / "molin-orca-plugins" / "imple-swarm"))
 
 DEFAULT_CONFIG = {
-    "_doc": "imple-swarm role config. harness: claude | codex | agy. "
-            "model: provider model id or null for the harness default. "
+    "_doc": "imple-swarm role config. harness: claude | codex | agy | pi. "
+            "model: provider model id (pi: provider/id) or null for the harness default. "
             "effort: low|medium|high|xhigh|max or null. mode: yolo | default | "
             "a harness-native mode (claude --permission-mode, agy --mode, "
             "codex --ask-for-approval). surface: chat (Orca launches the agent and "
             "picks permissions) | terminal (swarm launches the CLI; mode applies). "
-            "extra_args: appended verbatim. "
+            "start_args: extra CLI flags for the harness, as a list, or as "
+            "{harness: [flags]} so defaults can hold flags for each harness; "
+            "terminal surface only (Orca's chat launch takes no CLI flags). "
             "coordinator is used by `swarm.py start`.",
     "defaults": {"harness": "claude", "model": "opus", "effort": "high",
-                 "surface": "chat", "mode": "yolo", "extra_args": []},
+                 "surface": "chat", "mode": "yolo", "start_args": []},
     "roles": {
         "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
         "planner": {"harness": "claude", "model": "opus", "effort": "high"},
@@ -143,9 +147,15 @@ def load_config():
 def role_settings(cfg, role):
     if role not in CONFIG_ROLES:
         die(f"unknown role {role!r}; roles: {', '.join(CONFIG_ROLES)}")
-    merged = dict(DEFAULT_CONFIG["defaults"])
-    merged.update({k: v for k, v in cfg["defaults"].items() if v is not None})
-    merged.update(cfg["roles"].get(role) or {})
+    def layer(d):  # `extra_args` is the old name for `start_args`
+        d = {k: v for k, v in (d or {}).items() if v is not None}
+        if "extra_args" in d:
+            d.setdefault("start_args", d["extra_args"])
+            del d["extra_args"]
+        return d
+    merged = layer(DEFAULT_CONFIG["defaults"])
+    merged.update(layer(cfg["defaults"]))
+    merged.update(layer(cfg["roles"].get(role)))
     if merged.get("surface", "chat") not in SURFACES:
         die(f"role {role}: surface {merged['surface']!r} not one of {SURFACES}")
     if merged["harness"] not in HARNESSES:
@@ -160,19 +170,35 @@ def harness_argv(s, prompt=None):
     if model:
         argv += ["--model", model]
     if effort:
-        argv += (["-c", f"model_reasoning_effort={effort}"] if h == "codex"
-                 else ["--effort", effort])
-    if mode == "yolo":
+        argv += {"codex": ["-c", f"model_reasoning_effort={effort}"],
+                 "pi": ["--thinking", effort]}.get(h, ["--effort", effort])
+    if h == "pi":
+        # pi has no permission prompts; yolo only pre-trusts project files.
+        if mode == "yolo":
+            argv.append("--approve")
+        elif mode and mode != "default":
+            die(f"pi has no permission modes; use yolo or default, not {mode!r}")
+    elif mode == "yolo":
         argv.append({"claude": "--dangerously-skip-permissions",
                      "codex": "--dangerously-bypass-approvals-and-sandbox",
                      "agy": "--dangerously-skip-permissions"}[h])
     elif mode and mode != "default":
         argv += [{"claude": "--permission-mode", "codex": "--ask-for-approval",
                   "agy": "--mode"}[h], mode]
-    argv += list(s.get("extra_args") or [])
+    argv += start_args(s)
     if prompt:  # initial interactive prompt
         argv += (["--prompt-interactive", prompt] if h == "agy" else [prompt])
     return argv
+
+
+def start_args(s):
+    """Per-role CLI flags: a list, or {harness: list}."""
+    v = s.get("start_args") or []
+    if isinstance(v, dict):
+        v = v.get(s["harness"]) or []
+    if not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+        die(f"start_args must be a list of strings or {{harness: [strings]}}, got {v!r}")
+    return [os.path.expanduser(x) if x.startswith("~") else x for x in v]
 
 
 def chat_args(s):
@@ -188,7 +214,9 @@ def chat_args(s):
 
 def launch_desc(s):
     if s.get("surface", "chat") == "chat":
-        return "orca chat: " + shlex.join(chat_args(s))
+        ignored = start_args(s)
+        return "orca chat: " + shlex.join(chat_args(s)) + (
+            f"  (start_args ignored on chat: {shlex.join(ignored)})" if ignored else "")
     return "terminal: " + shlex.join(harness_argv(s))
 
 

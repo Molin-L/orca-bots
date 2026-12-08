@@ -1,6 +1,6 @@
 ---
 name: imple-swarm
-description: Run an implementation swarm in Orca (orca.dev). You are the coordinator and write no code. A planner session finds or builds a consensus plan of phases and parallel features; you get the user's approval through an Orca decision gate; one implementor session per feature builds it in its own worktree; reviewer sessions check it against the plan in at most 3 rounds; then you merge each phase and show a review-based trust report. Built on Orca's `orchestration` and `orca-cli` skills (runs, task graph, gates, ask/reply). Each role's harness (claude, codex, agy), model, effort and mode come from ~/.config/molin-orca-plugins/imple-swarm.json (yolo by default). Use when the user says "imple-swarm", "/imple-swarm", "swarm this epic", or asks to plan and implement a multi-feature change across parallel Orca agents. Do NOT use for a single small change, for one Orca worker (use `orchestration`), or outside Orca.
+description: Run an implementation swarm in Orca (orca.dev). You are the coordinator and write no code. A planner session finds or builds a consensus plan of phases and parallel features; you get the user's approval through an Orca decision gate; one implementor session per feature builds it in its own worktree; reviewer sessions check it against the plan in at most 3 rounds; then you merge each phase and show a review-based trust report. Built on Orca's `orchestration` and `orca-cli` skills (runs, task graph, gates, ask/reply). Each role's harness (claude, codex, agy, pi), model, effort and mode come from ~/.config/molin-orca-plugins/imple-swarm.json (yolo by default). Use when the user says "imple-swarm", "/imple-swarm", "swarm this epic", or asks to plan and implement a multi-feature change across parallel Orca agents. Do NOT use for a single small change, for one Orca worker (use `orchestration`), or outside Orca.
 ---
 
 # imple-swarm: coordinator
@@ -169,7 +169,8 @@ The planner's session is released when the plan is approved.
 - Questions the plan cannot answer go to the user, word for word.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool
-  (`AskUserQuestion` in Claude Code), so the user picks instead of typing.
+  (`AskUserQuestion` in Claude Code; `question` in pi, from pi's
+  `question.ts` example extension), so the user picks instead of typing.
   Put your recommendation first, marked "(Recommended)"; the user can
   always answer in their own words with "Other". Only when your harness has
   no such tool, ask with a short numbered list the user can answer by

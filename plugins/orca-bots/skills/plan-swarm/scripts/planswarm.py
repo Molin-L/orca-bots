@@ -43,11 +43,11 @@ NEW_KINDS = set(FINDING_KINDS) - {"confirms"}
 
 DEFAULT_CONFIG = {
     "_doc": "plan-swarm role config; same keys as imple-swarm.json. harness: "
-            "claude | codex | agy. surface: chat | terminal (mode applies to "
+            "claude | codex | agy | pi. surface: chat | terminal (mode applies to "
             "terminal). The coordinator is the session you run the skill in "
             "(or open with `start`).",
     "defaults": {"harness": "claude", "model": "opus", "effort": "high",
-                 "surface": "chat", "mode": "yolo", "extra_args": []},
+                 "surface": "chat", "mode": "yolo", "start_args": []},
     "roles": {
         "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
         "explorer": {"harness": "claude", "model": "opus", "effort": "medium"},
