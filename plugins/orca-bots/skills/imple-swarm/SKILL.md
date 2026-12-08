@@ -43,15 +43,24 @@ heredocs.
 
 ## 1. Init and plan
 
-1. From the epic's workspace, on the branch the work should land on, run
-   `SWARM init --epic <slug> --title "<title>"`. This creates the state dir
-   and an Orca Run for the epic. That branch is the **epic branch**.
+1. **Decide delivery first.** You own where the work lands. Follow
+   `references/delivery.md`:
+   - run `SWARM delivery-scan`
+   - propose a target branch (often a release train, not `main`) and a
+     method (`pr`, `merge` or `branch`), with your evidence
+   - ask the user with options
+
+   Then run `SWARM init --epic <slug> --title "<title>" --target <branch>
+   --deliver <method>`. This creates the **epic branch** `swarm/<slug>` in
+   its own Orca worktree, plus the state dir and an Orca Run for the epic.
+   The branch you are on does not matter: init never writes to it.
    **Plan from plan-swarm:** before writing a request, run `SWARM plans`.
    It lists the finished plan-swarm runs for this repo, each with an
    accepted, committed ADR and a validated plan. If the user names one, or
    their request matches one, initialise with it:
    `SWARM init --epic <slug> --title "<title>" --from-plan-swarm <slug>`.
-   Then skip steps 2–4 and go to section 2. The user still approves the
+   It inherits plan-swarm's epic branch, worktree and delivery decision,
+   so do not ask about delivery again. Then skip steps 2–4 and go to section 2. The user still approves the
    plan at the gate, and every implementor and reviewer brief points at
    the ADR.
 2. Write the user's request (plus any links or docs they gave) to a file,
@@ -155,9 +164,16 @@ table. Then give a short reading of it:
 Give the report path, the epic branch and its head commit. Claim tests pass
 only where a review recorded the check.
 
+Then **deliver**: remind the user of the target and method decided at
+init. Ask with options: **Deliver now (Recommended)**, **Not yet**. On
+yes, run `SWARM deliver --epic <slug>` and give the PR/MR link or the merge
+commit. A `merge` delivery pushes only with `--push`, which needs its own
+yes.
+
 Then run `SWARM cleanup --epic <slug>`. It releases any session that is
 still open and removes the worktrees of merged features that were not
-cleaned yet. Features that failed review, are blocked, or are unfinished
+cleaned yet. Once the epic is delivered, it also removes the epic worktree
+and keeps the epic branch. Features that failed review, are blocked, or are unfinished
 stay in place for the user to inspect; say which ones and where they are.
 For a feature the user abandoned, remove it only when they confirm, with
 `--feature <F> --force`. Its worktree is discarded and its branch is kept.
@@ -166,6 +182,9 @@ The planner's session is released when the plan is approved.
 ## Rules
 
 - Do not edit product code or the plan. Every change goes through a role.
+- Never commit, merge or push to the target or default branch yourself.
+  Work lands only on the epic branch, and reaches the target only through
+  `SWARM deliver`, the way the user chose at init.
 - Questions the plan cannot answer go to the user, word for word.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool

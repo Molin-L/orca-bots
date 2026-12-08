@@ -12,7 +12,10 @@ session cleanup), so the imple-swarm skill must be installed next to this one.
 
   config init|show|argv ROLE      per-role harness config
   doctor                          check Orca, harness CLIs, skills, imple-swarm
-  init --epic SLUG                state dir + Orca Run
+  delivery-scan                   where this repo delivers work (default branch,
+                                  release trains, written conventions)
+  init --epic SLUG --target B --deliver M
+                                  epic branch + worktree off the target, Orca Run
   adr-new --epic SLUG --title T   create docs/adr/NNNN-<slug>.md from the template
   approve-draft --epic SLUG       the user approved the draft; exploring may start
   explore --epic SLUG             launch one explorer per area of the next round
@@ -449,7 +452,9 @@ def cmd_handoff(a):
     print("imple-swarm plan ok:")
     for pid, title, fids in groups:
         print(f"  {pid} {title}: {', '.join(fids)}")
-    print(f"\nimple-swarm picks it up from {e['workspace']} (branch {e['branch']}):\n"
+    dl = e.get("delivery") or {}
+    print(f"\nimple-swarm picks it up from {e['workspace']} (branch {e['branch']}, "
+          f"delivers to {dl.get('target', '?')} by {dl.get('method', '?')}):\n"
           f"  /imple-swarm {a.epic}\n"
           f"which runs `python3 {imple} init --epic {a.epic} --from-plan-swarm {a.epic}`.")
 
@@ -457,7 +462,11 @@ def cmd_handoff(a):
 def cmd_cleanup(a):
     for l in sw.launches_for(a.epic, f"{a.epic}/"):
         sw.release(l, a.dry_run)
-    print("all plan-swarm sessions released (no worktrees were created)")
+    e = epic_json(a.epic)
+    print("all plan-swarm sessions released. The epic worktree "
+          f"{e['workspace']} (branch {e['branch']}, holding the ADR) is kept"
+          + (": imple-swarm builds on it." if e.get("phase") == "handed_off" else
+             "; remove it with `orca worktree rm` only if the user drops this plan."))
 
 
 def cmd_status(a):
@@ -498,7 +507,12 @@ def main():
     c = cmd("start", sw.cmd_start, epic=False, dry=True)
     c.add_argument("--request", required=True, help="the need, in your words, or @file")
     c.add_argument("--worktree", default="current")
-    cmd("init", sw.cmd_init, dry=True).add_argument("--title")
+    c = cmd("delivery-scan", sw.cmd_delivery_scan, epic=False)
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--no-fetch", action="store_true")
+    c = cmd("init", sw.cmd_init, dry=True)
+    c.add_argument("--title")
+    sw.add_delivery_args(c)
     cmd("adr-new", cmd_adr_new).add_argument("--title", required=True)
     cmd("approve-draft", cmd_approve_draft)
     cmd("explore", cmd_explore, dry=True).add_argument(

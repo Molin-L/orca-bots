@@ -37,8 +37,18 @@ validator. Write multiline text to files; never use heredocs.
 
 1. The user gives their **need**, and optionally an **implementation
    intention**. If either is unclear, ask before writing anything.
-2. From the repo's workspace, on the branch the ADR should land on:
-   - `PSWARM init --epic <slug> --title "<title>"`
+2. **Decide delivery first**, following
+   `../imple-swarm/references/delivery.md`:
+   - run `PSWARM delivery-scan`
+   - propose a target branch (often a release train, not `main`) and a
+     method, with your evidence
+   - ask the user with options
+
+   Then:
+   - `PSWARM init --epic <slug> --title "<title>" --target <branch> --deliver <method>`
+     creates the epic branch `swarm/<slug>` in its own Orca worktree. The
+     ADR is committed there, never on the branch you are on, and
+     imple-swarm builds on the same branch.
    - `PSWARM adr-new --epic <slug> --title "<title>"`
 
    This creates `docs/adr/NNNN-<slug>.md` from the template, or uses the

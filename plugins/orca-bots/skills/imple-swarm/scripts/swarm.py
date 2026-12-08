@@ -7,7 +7,10 @@ drives this; roles call `gap` and `review`. Subcommands:
   config init|show|argv ROLE    per-role harness config
   start --request TEXT          open a coordinator session in Orca
   doctor                        check orca, harness CLIs, Orca skills
-  init --epic SLUG              state dir + Orca Run for the epic
+  delivery-scan                 where this repo delivers work: default branch,
+                                release-train branches, written conventions
+  init --epic SLUG --target B --deliver pr|merge|branch
+                                epic branch + worktree off the target, Orca Run
   plan-check --epic SLUG        validate plan.json, print parallel groups
   gate --epic SLUG              Orca approval checkpoint + decision gate
   approve --epic SLUG           resolve the gate, build the task graph from the plan
@@ -19,6 +22,8 @@ drives this; roles call `gap` and `review`. Subcommands:
   feature-status ...            set blocked / abandoned / accepted by hand
   merge --epic --phase P        merge passed features, unblock the next phase,
                                 then clean up the merged features
+  deliver --epic SLUG           deliver the epic branch as decided at init
+                                (open the PR/MR, merge into the target, or leave it)
   cleanup --epic [--feature F]  release sessions, remove worktrees + dev envs
   status --epic SLUG            one line per feature
   report --epic SLUG            write report.md
@@ -394,34 +399,198 @@ def reviews_of(epic, feature):
                                          key=lambda p: int(p.stem.split("-")[1]))]
 
 
+# ---------------------------------------------------------------- delivery
+# Where the work lands is decided once, with the user, before anything is
+# built: the target branch (often a release train, not the default branch),
+# the base it starts from, and how it is delivered. The swarm only ever
+# commits to its own epic branch; `deliver` is the one step that touches the
+# target.
+
+DELIVER_METHODS = ("pr", "merge", "branch")
+TRAIN_RE = re.compile(
+    r"^(release|releases|rc|train|pre-?release|hotfix|maint(enance)?)[/_-]"
+    r"|^(develop|development|dev|next|staging|canary|beta|alpha|integration|trunk)$"
+    r"|^v?\d+\.\d+(\.(x|\d+))?(-\w+)?$", re.I)
+CONVENTION_FILES = ("CONTRIBUTING.md", "CLAUDE.md", "AGENTS.md", "README.md",
+                    "RELEASING.md", "RELEASE.md", "docs/RELEASE.md",
+                    "docs/releasing.md", "docs/contributing.md",
+                    ".github/pull_request_template.md", ".gitlab-ci.yml")
+CONVENTION_RE = re.compile(
+    r"release[ -]train|pre-?release|target branch|base branch|branch (off|from)"
+    r"|merge (in)?to|merge request|pull request|\bdevelop\b|release/|rc/|main branch",
+    re.I)
+
+
+def repo_facts(cwd, fetch=True):
+    remotes = (git("remote", cwd=cwd) or "").split()
+    remote = "origin" if "origin" in remotes else (remotes[0] if remotes else None)
+    if remote and fetch:
+        git("fetch", "--prune", "--quiet", remote, cwd=cwd)
+    default = ""
+    if remote:
+        ref = git("symbolic-ref", "--short", "-q", f"refs/remotes/{remote}/HEAD", cwd=cwd)
+        default = ref.split("/", 1)[1] if "/" in ref else ""
+    if not default:
+        default = next((b for b in ("main", "master", "trunk")
+                        if git("rev-parse", "-q", "--verify", f"refs/heads/{b}", cwd=cwd)), "")
+    url = git("remote", "get-url", remote, cwd=cwd) if remote else ""
+    top = git("rev-parse", "--show-toplevel", cwd=cwd) or cwd
+    forge = ("github" if "github" in url else
+             "gitlab" if "gitlab" in url or (Path(top) / ".gitlab-ci.yml").exists()
+             else "unknown")
+    refs = [x.split("|") for x in (git(
+        "for-each-ref", "--sort=-committerdate",
+        "--format=%(refname:short)|%(committerdate:short)|%(committerdate:unix)",
+        *([f"refs/remotes/{remote}"] if remote else []), "refs/heads", cwd=cwd) or "").splitlines()]
+    seen, branches = set(), []
+    def newest(r):  # by commit time, then by version numbers in the name
+        return (int(r[2] or 0), [int(n) for n in re.findall(r"\d+", r[0])])
+    for name, date, _ in sorted((r for r in refs if len(r) == 3), key=newest, reverse=True):
+        short = name.split("/", 1)[1] if remote and name.startswith(remote + "/") else name
+        if short in seen or short == "HEAD" or name == remote:
+            continue
+        seen.add(short)
+        branches.append({"branch": short, "last_commit": date,
+                         "remote": name.startswith(f"{remote}/") if remote else False})
+    trains = [b for b in branches if TRAIN_RE.search(b["branch"])]
+    notes = []
+    files = list(CONVENTION_FILES) + [str(x.relative_to(top)) for x in
+                                      sorted((Path(top) / ".github" / "workflows").glob("*.y*ml"))]
+    for rel in files:
+        fp = Path(top) / rel
+        if not fp.is_file():
+            continue
+        for i, line in enumerate(fp.read_text(errors="replace").splitlines(), 1):
+            if CONVENTION_RE.search(line) and len(notes) < 40:
+                notes.append(f"{rel}:{i}: {line.strip()[:160]}")
+    return {"workspace": top, "current_branch": git("symbolic-ref", "--short", "-q", "HEAD", cwd=cwd),
+            "remote": remote, "remote_url": url, "forge": forge,
+            "default_branch": default, "train_branches": trains[:15],
+            "recent_branches": [b for b in branches if b not in trains][:10],
+            "conventions": notes,
+            "repo": git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd)}
+
+
+def cmd_delivery_scan(a):
+    f = repo_facts(os.getcwd(), fetch=not a.no_fetch)
+    if a.json:
+        print(json.dumps(f, indent=2))
+        return
+    print(f"repo {f['workspace']} · remote {f['remote'] or '-'} ({f['forge']}) · "
+          f"default branch {f['default_branch'] or '?'} · you are on {f['current_branch'] or 'detached HEAD'}")
+    print("release-train / integration branches (newest first):")
+    for b in f["train_branches"] or [{"branch": "(none found)", "last_commit": ""}]:
+        print(f"  {b['branch']:<32} {b['last_commit']}")
+    print("other recent branches:")
+    for b in f["recent_branches"]:
+        print(f"  {b['branch']:<32} {b['last_commit']}")
+    print("written conventions (lines that mention branches or delivery):")
+    for n in f["conventions"] or ["  (none found)"]:
+        print(f"  {n}")
+
+
+def add_delivery_args(c):
+    c.add_argument("--target", help="branch the work is finally delivered to "
+                   "(e.g. the current release train); decided with the user")
+    c.add_argument("--deliver", choices=DELIVER_METHODS,
+                   help="pr: push the epic branch and open a PR/MR to --target; "
+                        "merge: merge into --target locally; branch: leave the epic branch")
+    c.add_argument("--base", help="ref the epic branch starts from (default: the "
+                   "remote tip of --target)")
+    c.add_argument("--epic-branch", help="default: swarm/<epic>")
+    c.add_argument("--allow-default-target", action="store_true",
+                   help="the user chose to deliver to the default branch although "
+                        "release-train branches exist, or chose `merge` into it")
+
+
+def decide_delivery(a, facts):
+    if not a.target or not a.deliver:
+        die("init needs --target and --deliver. Run `delivery-scan`, propose where "
+            "the work should land, and ask the user before init (see SKILL.md)")
+    remote, default = facts["remote"], facts["default_branch"]
+    trains = [b["branch"] for b in facts["train_branches"]]
+    if a.target == default and not a.allow_default_target and (trains or a.deliver == "merge"):
+        why = (f"this repo has release-train/integration branches ({', '.join(trains[:6])})"
+               if trains else "`merge` would write straight into it")
+        die(f"--target {a.target} is the default branch, but {why}. Deliver to the "
+            "branch the repo's conventions name, or pass --allow-default-target once "
+            "the user has chosen the default branch")
+    epic_branch = a.epic_branch or f"swarm/{a.epic}"
+    if epic_branch in (a.target, default):
+        die(f"the epic branch must be its own branch, not {epic_branch}")
+    has_remote_target = bool(remote and git("rev-parse", "-q", "--verify",
+                                            f"refs/remotes/{remote}/{a.target}"))
+    if not has_remote_target and not git("rev-parse", "-q", "--verify",
+                                         f"refs/heads/{a.target}"):
+        die(f"target branch {a.target} exists neither locally nor on {remote}")
+    base = a.base or (f"{remote}/{a.target}" if has_remote_target else a.target)
+    if not git("rev-parse", "-q", "--verify", base + "^{commit}"):
+        die(f"base {base} is not a commit")
+    if a.deliver == "pr" and facts["forge"] == "unknown":
+        print(f"warning: forge of {facts['remote_url'] or 'this repo'} is unknown; "
+              "`deliver` will push the branch but cannot open the PR/MR itself",
+              file=sys.stderr)
+    return {"target": a.target, "method": a.deliver, "base": base,
+            "base_commit": git("rev-parse", base), "epic_branch": epic_branch,
+            "remote": remote, "forge": facts["forge"], "default_branch": default,
+            "train_branches": trains, "decided": now()}
+
+
+def create_epic_worktree(a, dl):
+    """The epic gets its own Orca worktree on its own branch, so the user's
+    checkout (often on main) is never written to."""
+    if git("rev-parse", "-q", "--verify", f"refs/heads/{dl['epic_branch']}"):
+        die(f"branch {dl['epic_branch']} already exists; pick --epic-branch or remove it")
+    res = orca(["worktree", "create", "--name", a.epic, "--base-branch", dl["base"],
+                "--branch", dl["epic_branch"]], a.dry_run)
+    path = find_key(res, "path") or (f"<worktree:{a.epic}>" if a.dry_run else None)
+    if not path:
+        die("worktree create returned no path")
+    if not a.dry_run:
+        got = git("symbolic-ref", "--short", "-q", "HEAD", cwd=path)
+        if got != dl["epic_branch"]:
+            die(f"epic worktree {path} is on {got}, expected {dl['epic_branch']}")
+    return path
+
+
 def cmd_init(a):
     d = state_dir(a.epic, must_exist=False)
     if (d / "epic.json").exists():
         print(f"exists: {d}")
         return
-    cwd = os.getcwd()
-    branch = git("symbolic-ref", "--short", "-q", "HEAD", cwd=cwd)
-    if not branch and not a.dry_run:
-        die("run init from a workspace on a branch (not detached HEAD)")
-    plan = None
+    plan, pe = None, None
     if getattr(a, "from_plan_swarm", None):
         src = PLAN_SWARM_STATE / a.from_plan_swarm
         pe = read_json(src / "epic.json")
         if pe.get("phase") != "handed_off":
             die(f"plan-swarm {a.from_plan_swarm} is {pe.get('phase')}; it must finish "
                 "with `handoff` first")
+        if not pe.get("delivery"):
+            die(f"plan-swarm {a.from_plan_swarm} has no delivery decision (it predates "
+                "it); re-run its init with --target/--deliver")
         a.plan = str(src / "imple-plan.json")
     if getattr(a, "plan", None):  # a plan handed over by plan-swarm
         plan = read_json(a.plan)
         errors, _, _ = check_plan(plan)
         if errors:
             die("handed-over plan fails plan-check: " + "; ".join(errors))
+    if pe:  # same epic branch and worktree as the plan; the ADR is already on it
+        dl, ws, repo = pe["delivery"], pe["workspace"], pe.get("repo")
+        if not a.dry_run and git("symbolic-ref", "--short", "-q", "HEAD", cwd=ws) != dl["epic_branch"]:
+            die(f"plan-swarm worktree {ws} is not on {dl['epic_branch']}")
+        print(f"delivery from plan-swarm: {dl['epic_branch']} -> {dl['target']} "
+              f"({dl['method']})", file=sys.stderr)
+    else:
+        facts = repo_facts(os.getcwd())
+        dl, repo = decide_delivery(a, facts), facts["repo"]
+        ws = create_epic_worktree(a, dl)
     res = orca(["orchestration", "run-create", "--objective",
                 f"{PROFILE} {a.epic}: {a.title or a.epic}"], a.dry_run)
     write_json(d / "epic.json", {
         "epic": a.epic, "title": a.title or a.epic, "created": now(),
-        "workspace": git("rev-parse", "--show-toplevel", cwd=cwd) or cwd,
-        "branch": branch, "base_commit": git("rev-parse", "HEAD", cwd=cwd),
+        "workspace": ws, "repo": repo, "branch": dl["epic_branch"],
+        "base_commit": (git("rev-parse", "HEAD", cwd=ws) or dl["base_commit"]),
+        "delivery": dl,
         "run": extract_id(res, "run", a.dry_run, "<run-id>"),
         "config": load_config(),
         "plan_source": getattr(a, "from_plan_swarm", None) and
@@ -437,19 +606,24 @@ def cmd_init(a):
         print(f"plan handed over from {a.plan}; skip the planner and go to the gate",
               file=sys.stderr)
     print(d)
+    print(f"epic branch {dl['epic_branch']} in {ws}, from {dl['base']}; delivers to "
+          f"{dl['target']} by {dl['method']}")
 
 
 def cmd_plans(a):
     """Finished plan-swarm runs (accepted ADR + plan) for this repo."""
     ws = git("rev-parse", "--show-toplevel") or os.getcwd()
+    repo = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     rows = []
     for d in sorted(PLAN_SWARM_STATE.glob("*/epic.json")) if PLAN_SWARM_STATE.exists() else []:
         e = read_json(d)
-        if e.get("phase") != "handed_off" or (not a.all and e.get("workspace") != ws):
+        here = (e.get("repo") == repo) if e.get("repo") else e.get("workspace") == ws
+        if e.get("phase") != "handed_off" or (not a.all and not here):
             continue
         rows.append(e)
         print(f"{e['epic']:<24} {e.get('title', ''):<40} ADR {e.get('adr')} · "
-              f"branch {e.get('branch')} · handed off {e.get('handed_off', '')[:16]}")
+              f"branch {e.get('branch')} -> {(e.get('delivery') or {}).get('target', '?')} · "
+              f"handed off {e.get('handed_off', '')[:16]}")
     if not rows:
         print("no finished plan-swarm plans" + ("" if a.all else f" for {ws}"))
 
@@ -978,6 +1152,95 @@ def cmd_merge(a):
                 cleanup_feature(a.epic, f["id"], a.dry_run)
 
 
+# ---------------------------------------------------------------- deliver
+
+def cmd_deliver(a):
+    """The only step that touches the target branch, and only the way the
+    user chose at init."""
+    d = state_dir(a.epic)
+    epic, plan = read_json(d / "epic.json"), load_plan(a.epic)
+    dl, ws = epic.get("delivery"), epic["workspace"]
+    if not dl:
+        die("this epic has no delivery decision (created before it); deliver by hand "
+            "after asking the user")
+    if dl.get("done") and not a.again:
+        die(f"already delivered: {json.dumps(dl['done'])}")
+    open_ = [f"{f['id']}={load_feature(a.epic, f['id']).get('state', 'planned')}"
+             for ph in plan["phases"] for f in ph["features"]
+             if load_feature(a.epic, f["id"]).get("state") not in ("merged", "abandoned")]
+    if open_ and not a.accept_unmerged:
+        die(f"not every feature is merged into the epic branch: {', '.join(open_)}. "
+            "Pass --accept-unmerged once the user decided to deliver without them")
+    if git("status", "--porcelain", cwd=ws) and not a.dry_run:
+        die(f"epic workspace {ws} has uncommitted changes")
+    eb, target, remote = dl["epic_branch"], dl["target"], dl.get("remote")
+    head = git("rev-parse", eb, cwd=ws)
+    report = d / "report.md"
+    title = f"{epic['title']} ({a.epic})"
+    done = {"method": dl["method"], "epic_head": head, "at": now()}
+
+    def run(cmd, cwd=ws):
+        print("+ " + shlex.join(cmd), file=sys.stderr)
+        if a.dry_run:
+            return ""
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"`{shlex.join(cmd[:3])}` failed:\n{(r.stdout + r.stderr).strip()}", code=1)
+        return r.stdout.strip()
+
+    if dl["method"] == "branch":
+        print(f"delivered as a branch: {eb} at {head}; nothing pushed or merged")
+    elif dl["method"] == "pr":
+        if not remote:
+            die("no git remote to push to")
+        if not report.exists():
+            die(f"run `report --epic {a.epic}` first; it becomes the PR/MR description")
+        run(["git", "push", "-u", remote, eb])
+        if dl["forge"] == "github":
+            url = run(["gh", "pr", "create", "--base", target, "--head", eb,
+                       "--title", title, "--body-file", str(report)])
+        elif dl["forge"] == "gitlab":
+            url = run(["glab", "mr", "create", "--source-branch", eb, "--target-branch",
+                       target, "--title", title, "--description", report.read_text(),
+                       "--yes"])
+        else:
+            url = ""
+            print(f"pushed {eb}; this forge is unknown, so open the PR/MR to {target} by hand")
+        done["url"] = (url.splitlines() or [""])[-1]
+        print(f"PR/MR {eb} -> {target}: {done['url'] or '(open it by hand)'}")
+    else:  # merge
+        wts = git("worktree", "list", "--porcelain", cwd=ws).split("\n\n")
+        holder = next((blk.split("\n")[0][9:] for blk in wts
+                       if f"branch refs/heads/{target}" in blk), None)
+        tmp = None
+        if holder:
+            if git("status", "--porcelain", cwd=holder) and not a.dry_run:
+                die(f"{target} is checked out in {holder} with uncommitted changes")
+            where = holder
+        else:
+            tmp = str(STATE_ROOT / a.epic / "deliver-wt")
+            if not git("rev-parse", "-q", "--verify", f"refs/heads/{target}", cwd=ws):
+                run(["git", "branch", "--track", target, f"{remote}/{target}"])
+            run(["git", "worktree", "add", tmp, target])
+            where = tmp
+        if remote:
+            run(["git", "pull", "--ff-only", remote, target], cwd=where)
+        run(["git", "merge", "--no-ff", "--no-edit", "-m",
+             f"merge({a.epic}): {epic['title']}", eb], cwd=where)
+        done["merge_commit"] = git("rev-parse", "HEAD", cwd=where) if not a.dry_run else "<merge>"
+        if a.push:
+            run(["git", "push", remote, target], cwd=where)
+            done["pushed"] = True
+        if tmp:
+            run(["git", "worktree", "remove", tmp])
+        print(f"merged {eb} into {target} at {done['merge_commit']}"
+              + (" and pushed" if a.push else "; not pushed (pass --push once the user says so)"))
+    if not a.dry_run:
+        dl["done"] = done
+        epic["delivery"] = dl
+        write_json(d / "epic.json", epic)
+
+
 # ---------------------------------------------------------------- cleanup
 
 def launches_for(epic, prefix):
@@ -1059,6 +1322,22 @@ def cmd_cleanup(a):
     if kept:
         print("kept for the user: " + ", ".join(kept)
               + " (abandoned features need --force; their branch is kept)")
+    e = read_json(state_dir(epic) / "epic.json")
+    dl = e.get("delivery") or {}
+    if a.feature or not dl.get("done") or kept or e.get("epic_worktree_removed"):
+        if not a.feature and dl and not dl.get("done"):
+            print(f"epic worktree {e['workspace']} kept: not delivered yet")
+        return
+    res = orca(["worktree", "rm", "--worktree", f"path:{e['workspace']}", "--run-hooks"],
+               a.dry_run, allow_fail=True)
+    if a.dry_run or res.get("ok"):
+        print(f"epic worktree {e['workspace']}: removed (branch {dl['epic_branch']} kept)")
+        if not a.dry_run:
+            e["epic_worktree_removed"] = now()
+            write_json(state_dir(epic) / "epic.json", e)
+    else:
+        print(f"epic worktree {e['workspace']}: NOT removed: "
+              f"{json.dumps(res.get('error') or res)[:300]}")
 
 
 # ---------------------------------------------------------------- report
@@ -1175,8 +1454,12 @@ def main():
     c = cmd("start", cmd_start, epic=False, dry=True)
     c.add_argument("--request", required=True, help="the epic, in your words, or @file")
     c.add_argument("--worktree", default="current")
+    c = cmd("delivery-scan", cmd_delivery_scan, epic=False)
+    c.add_argument("--json", action="store_true")
+    c.add_argument("--no-fetch", action="store_true")
     c = cmd("init", cmd_init, dry=True)
     c.add_argument("--title")
+    add_delivery_args(c)
     c.add_argument("--plan", help="plan.json handed over by plan-swarm")
     c.add_argument("--from-plan-swarm", metavar="SLUG",
                    help="take the plan of a finished plan-swarm run")
@@ -1209,6 +1492,11 @@ def main():
     c.add_argument("--accept-unmerged", action="store_true")
     c.add_argument("--keep-worktrees", action="store_true",
                    help="skip cleanup of the merged features")
+    c = cmd("deliver", cmd_deliver, dry=True)
+    c.add_argument("--accept-unmerged", action="store_true")
+    c.add_argument("--push", action="store_true",
+                   help="merge method: also push the target (only when the user said so)")
+    c.add_argument("--again", action="store_true")
     c = cmd("cleanup", cmd_cleanup, dry=True)
     c.add_argument("--feature")
     c.add_argument("--force", action="store_true",
