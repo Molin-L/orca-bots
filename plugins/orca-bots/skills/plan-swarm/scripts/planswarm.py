@@ -122,19 +122,12 @@ def cmd_doctor(a):
     sw.cmd_doctor(a)
 
 
-def find_adr_dir(ws):
-    for rel in ("docs/adr", "doc/adr", "docs/decisions", "adr", "docs/architecture/decisions"):
-        if (ws / rel).is_dir():
-            return rel
-    return "docs/adr"
-
-
 def cmd_adr_new(a):
     e = epic_json(a.epic)
     if e.get("adr"):
         die(f"this epic already has {e['adr']}")
     ws = Path(e["workspace"])
-    rel = find_adr_dir(ws)
+    rel = sw.find_adr_dir(ws)
     d = ws / rel
     d.mkdir(parents=True, exist_ok=True)
     nums = [int(m.group(1)) for p in d.iterdir()

@@ -111,10 +111,45 @@ Handle each wake by what woke you:
 | implementor reports done | `SWARM launch reviewer --epic <slug> --feature <F>` |
 | reviewer reports done | read what `review` printed (it is in `SWARM status`) |
 | ↳ `passed` | nothing; it merges with its phase |
-| ↳ `changes_requested` | `SWARM rework --epic <slug> --feature <F>` sends the findings to the same implementor; review again when it reports |
+| ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs the user: see "Agent-added design" below |
+| ↳ `changes_requested` | first settle any pending decisions (below), then `SWARM rework --epic <slug> --feature <F>` sends the findings and the user's design answers to the same implementor; review again when it reports |
 | ↳ `review_failed` | ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`) |
 | implementor `ask` | see "Gaps" below |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
+
+**Agent-added design.** Reviewers look for behaviour the plan and ADR did
+not decide:
+- implicit state machines: status or mode flags, retry and reconnect
+  loops, lifecycles
+- hidden handling of abnormal cases: silent fallbacks, defaults, clamping,
+  swallowed errors
+- unstated choices: timeouts, limits, ordering, caching, the shape of
+  persisted data
+
+Each one is classed as a `decision` or a `supplement`. A *decision* is one
+the user should make; *supplements* only fill in detail.
+`SWARM designs --epic <slug> --pending` lists the open decisions.
+
+- Ask the user about each **decision as soon as its review lands**, one
+  question per design, with options. Give what it does, where it is, the
+  states and transitions of a state machine, why the reviewer thinks the
+  user should decide, and the reviewer's suggested question.
+  - **Keep (Recommended** only if the reviewer saw no problem**)**: the
+    behaviour stays and becomes the user's decision.
+  - **Change**: the user says how, under "Other" or in a follow-up.
+  - **Remove**: drop the behaviour.
+
+  Record the answer with the user's words:
+  `SWARM design --epic <slug> --feature <F> --id <D> --answer keep|change|remove --note "<user's words>"`.
+  Only that feature waits; the others keep running.
+- After the last answer: if every decision was kept, the feature is
+  `passed`. If any is change or remove, it is `changes_requested`: run
+  `rework`, and the implementor gets the user's direction. The re-review
+  this causes does not count against the review rounds.
+- *Supplements* do not block. They are listed in the report under "What
+  you should know".
+- Every design, of both classes, is **recorded in the ADR** when its phase
+  merges (see Phase end). Never record one yourself by hand.
 
 **Gaps.** An implementor that hits a plan-versus-environment gap records it
 and asks you.
@@ -141,6 +176,16 @@ merged feature:
   per-workspace dev container or VM if the repo has one
 - deletes its branch if Orca can prove it is merged
 
+Then it **records every agent-added design** of the merged features in
+the epic's ADR, in a commit on the epic branch:
+- a table per phase under "Implementation behaviours"
+- each state machine as a state/transition table
+- each answered decision in the Decision log, in the user's words
+
+If the epic has no ADR (no plan-swarm), it creates one in the repo's ADR
+folder the first time there is something to record. `deliver` refuses
+while a merged design is not yet in the ADR.
+
 It prints what it removed. Anything it could not remove (for example,
 because an archive hook failed) it leaves in place and names; tell the user
 about it.
@@ -160,6 +205,10 @@ table. Then give a short reading of it:
 - which ones to inspect by hand: rework, gaps, or a reviewer on the same
   model as the implementor
 - which ones failed review, and why
+- the **What you should know** section: every agent-added design, with its
+  class, the user's answer, and whether the implementor declared it. Point
+  out designs the implementor did *not* declare, and any supplement the
+  user may want to revisit. Give the ADR path.
 
 Give the report path, the epic branch and its head commit. Claim tests pass
 only where a review recorded the check.

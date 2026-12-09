@@ -55,6 +55,22 @@ command, then report done. Your report gives:
 - the files changed
 - each check command you ran and its pass/fail result
 - any gaps you raised
+- the behaviour you added that the plan does not specify (below)
+
+**Declare what you added.** Before reporting done, write
+`{{STATE}}/features/{{FEATURE}}/declared-designs.json`: a list of every
+behaviour you implemented that the plan and ADR do not spell out. Use `[]`
+if there is none. Count:
+- any state you track: status, mode or phase fields, flags that change
+  behaviour, retry or reconnect loops, lifecycles
+- any handling of abnormal cases: fallbacks, defaults, clamping, swallowed
+  or converted errors
+- any value or order you chose: timeouts, limits, cache rules, ordering,
+  the shape of stored data
+
+Each entry is `{"summary": "...", "where": "path:line", "why": "why it was
+needed"}`. Declaring is not confessing: the user decides whether it stays.
+A reviewer who finds undeclared behaviour reports that too.
 
 A failing check is a result to report. Do not hide it, and do not claim it
 is fixed.

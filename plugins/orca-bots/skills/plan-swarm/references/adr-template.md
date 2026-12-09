@@ -80,6 +80,13 @@ decision that are simpler or fit the codebase better than the user's
 intention. Each item carries its evidence, its trade-offs, and whether the
 user adopted it.
 
+## Implementation behaviours
+
+Filled in by imple-swarm when each phase merges. It lists behaviour the
+implementing agents added that this ADR did not decide: implicit state
+machines, fallbacks, unstated choices. Each one shows its class, and for a
+decision, the user's answer. Do not write here during planning.
+
 ## Rounds
 
 | Round | Areas | New decision findings | Challenge | Converged |

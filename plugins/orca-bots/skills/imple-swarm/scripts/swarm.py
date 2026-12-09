@@ -19,6 +19,8 @@ drives this; roles call `gap` and `review`. Subcommands:
   rework --epic --feature       send the last review's findings to the implementor
   review --epic --feature       record one review round (reviewer calls this)
   gap --epic --feature ...      record a plan-vs-environment gap
+  designs --epic [--pending]    agent-added designs the reviewers found
+  design --epic --feature --id  record the user's keep | change | remove answer
   feature-status ...            set blocked / abandoned / accepted by hand
   merge --epic --phase P        merge passed features, unblock the next phase,
                                 then clean up the merged features
@@ -56,6 +58,12 @@ SKILL_HOMES = {
 }
 REQUIRED_ORCA_SKILLS = ("orchestration", "orca-cli")
 VERDICTS = ("pass", "changes_requested", "fail")
+# Agent-added design: behaviour the plan/ADR did not decide. `decision` blocks
+# its feature until the user answers; `supplement` is reported. Both are
+# recorded in the ADR when the phase merges.
+DESIGN_KINDS = ("state_machine", "fallback", "choice", "other")
+DESIGN_CLASSES = ("decision", "supplement")
+DESIGN_ANSWERS = ("keep", "change", "remove")
 ACTIVE = ("implementing", "reviewing", "rework")
 
 CONFIG_DIR = Path(os.environ.get(
@@ -590,7 +598,7 @@ def cmd_init(a):
         "epic": a.epic, "title": a.title or a.epic, "created": now(),
         "workspace": ws, "repo": repo, "branch": dl["epic_branch"],
         "base_commit": (git("rev-parse", "HEAD", cwd=ws) or dl["base_commit"]),
-        "delivery": dl,
+        "delivery": dl, "adr": (pe or {}).get("adr"),
         "run": extract_id(res, "run", a.dry_run, "<run-id>"),
         "config": load_config(),
         "plan_source": getattr(a, "from_plan_swarm", None) and
@@ -1004,9 +1012,15 @@ def cmd_launch(a):
         die(f"{a.feature} is {f.get('state')}; a review follows an implementor "
             "report (implementing or rework)")
     rnd = len(reviews_of(a.epic, a.feature)) + 1
-    maxr = load_config()["limits"]["max_review_rounds"]
+    maxr = load_config()["limits"]["max_review_rounds"] + f.get("design_reworks", 0)
     if rnd > maxr:
         die(f"{a.feature} already used {maxr} review rounds")
+    known = load_designs(a.epic, a.feature).values()
+    known_txt = "\n".join(
+        f"- {x['id']} [{x['class']}/{x['kind']}] {x['status']}"
+        f"{' (' + x['answer'] + ': ' + x.get('note', '') + ')' if x.get('answer') else ''}"
+        f": {x['summary']} ({x['where']})" for x in known) or "- none"
+    declared = fdir(a.epic, a.feature) / "declared-designs.json"
     prior = "\n".join(f"- {p}" for p in sorted(
         str(x) for x in fdir(a.epic, a.feature).glob("review-[0-9]*.json"))) or "- none"
     assignment = (feature_assignment(plan, a.feature) +
@@ -1014,7 +1028,12 @@ def cmd_launch(a):
                   f"Worktree: `{f['worktree']}` · branch `{f['branch']}` · "
                   f"base commit `{f['base_commit']}`\n\n"
                   f"Review `git diff {f['base_commit']}...HEAD` in that worktree.\n\n"
-                  f"Earlier rounds:\n{prior}\n\n{extra}")
+                  f"Earlier rounds:\n{prior}\n\n"
+                  f"Agent-added designs already recorded (refer to them by id; do not "
+                  f"report them again as new):\n{known_txt}\n\n"
+                  f"The implementor's declared designs: `{declared}`"
+                  f"{'' if declared.exists() else ' (missing: the implementor declared none)'}"
+                  f"\n\n{extra}")
     brief = write_brief(a.epic, f"review-{a.feature}-r{rnd}",
                         render("reviewer", a.epic, a.feature, assignment))
     out = start_role("reviewer", a.epic, f"{a.epic}/{a.feature}: review {rnd}",
@@ -1027,6 +1046,74 @@ def cmd_launch(a):
 
 
 # ---------------------------------------------------------------- loop
+
+def load_designs(epic, feature):
+    return read_json(fdir(epic, feature) / "designs.json", default={"items": {}})["items"]
+
+
+def save_designs(epic, feature, items):
+    write_json(fdir(epic, feature) / "designs.json", {"items": items})
+
+
+def pending_decisions(epic, feature):
+    return [x for x in load_designs(epic, feature).values() if x["status"] == "pending"]
+
+
+def check_designs(items, known):
+    errs = []
+    if not isinstance(items, list):
+        return ["agent_designs must be a list (use [] when there are none)"]
+    for i, x in enumerate(items):
+        tag = f"agent_designs[{i}]"
+        if x.get("id") and x["id"] in known:
+            k = known[x["id"]]
+            if k["status"] == "change" and not x.get("summary"):
+                errs.append(f"{tag}: {x['id']} was changed by the user; describe it as "
+                            "built now (summary, where, and states/transitions for a "
+                            "state machine)")
+            continue  # a design an earlier round already reported
+        if x.get("id"):
+            errs.append(f"{tag}: id {x['id']} is not a known design; omit id for a new one")
+        if x.get("kind") not in DESIGN_KINDS:
+            errs.append(f"{tag}: kind must be one of {DESIGN_KINDS}")
+        if x.get("class") not in DESIGN_CLASSES:
+            errs.append(f"{tag}: class must be one of {DESIGN_CLASSES}")
+        for k in ("summary", "where", "why"):
+            if not x.get(k):
+                errs.append(f"{tag}: {k} is required")
+        if x.get("kind") == "state_machine":
+            tr = x.get("transitions")
+            if not x.get("states") or not isinstance(tr, list) or not tr or not all(
+                    isinstance(y, dict) and {"from", "on", "to"} <= set(y) for y in tr):
+                errs.append(f"{tag}: a state_machine needs states and transitions "
+                            "[{from, on, to}]")
+    return errs
+
+
+def record_designs(epic, feature, items, rnd):
+    known = load_designs(epic, feature)
+    new = []
+    for x in items:
+        if x.get("id") in known:
+            k = known[x["id"]]
+            if k["status"] in ("change", "remove") and x.get("summary"):
+                k["as_built"] = {f: x.get(f) for f in
+                                 ("summary", "where", "states", "transitions")}
+                k["as_built"]["round"] = rnd
+            continue
+        did = f"D{len(known) + 1}"
+        known[did] = {
+            "id": did, "feature": feature, "round": rnd, "kind": x["kind"],
+            "class": x["class"], "summary": x["summary"], "where": x["where"],
+            "why": x["why"], "traces_to": x.get("traces_to"),
+            "declared": bool(x.get("declared")),
+            "states": x.get("states"), "transitions": x.get("transitions"),
+            "question": x.get("question"), "options": x.get("options"),
+            "status": "pending" if x["class"] == "decision" else "noted"}
+        new.append(did)
+    save_designs(epic, feature, known)
+    return new
+
 
 def cmd_review(a):
     fd = fdir(a.epic, a.feature)
@@ -1042,24 +1129,96 @@ def cmd_review(a):
         errs.append("a pass verdict cannot carry blocker or major findings")
     if not rec.get("summary"):
         errs.append("summary is required")
+    if "agent_designs" not in rec:
+        errs.append("agent_designs is required (use [] when there are none)")
+    else:
+        errs += check_designs(rec["agent_designs"], load_designs(a.epic, a.feature))
     if errs:
         die("; ".join(errs))
     f = load_feature(a.epic, a.feature)
     rnd = len(reviews_of(a.epic, a.feature)) + 1
+    maxr += f.get("design_reworks", 0)  # re-reviews after a design answer are free
     if rnd > maxr:
         die(f"{a.feature} already has {maxr} review rounds")
     rec.update({"feature": a.feature, "round": rnd, "recorded": now(),
                 "reviewer": f.get("reviewer_harness"),
                 "head": git("rev-parse", "HEAD", cwd=f.get("worktree")) or None})
     write_json(fd / f"review-{rnd}.json", rec)
-    if rec["verdict"] == "pass":
+    new = record_designs(a.epic, a.feature, rec["agent_designs"], rnd)
+    pending = pending_decisions(a.epic, a.feature)
+    if new:
+        print(f"agent-added designs: {', '.join(new)} "
+              f"({len(pending)} decision(s) waiting for the user)")
+    if rec["verdict"] == "pass" and pending:
+        state, nxt = "awaiting_decision", (
+            "ask the user about each pending decision (`designs --pending`), then "
+            "record each answer with `design`")
+    elif rec["verdict"] == "pass":
         state, nxt = "passed", "merge it at the end of its phase"
     elif rec["verdict"] == "fail" or rnd >= maxr:
         state, nxt = "review_failed", "ask the user: re-plan, accept as-is, or drop"
     else:
         state, nxt = "changes_requested", f"run `rework`; {maxr - rnd} round(s) left"
+        if pending:
+            nxt = ("ask the user about the pending decisions first, so the rework "
+                   "carries their answers; then " + nxt)
     save_feature(a.epic, a.feature, state=state)
     print(f"round {rnd}/{maxr}: {rec['verdict']} -> {state}. next: {nxt}")
+
+
+def cmd_designs(a):
+    plan = load_plan(a.epic)
+    rows = 0
+    for ph in plan["phases"]:
+        for f in ph["features"]:
+            for x in load_designs(a.epic, f["id"]).values():
+                if a.pending and x["status"] != "pending":
+                    continue
+                rows += 1
+                print(f"{f['id']}.{x['id']} [{x['class']}/{x['kind']}] {x['status']}: "
+                      f"{x['summary']} ({x['where']})")
+                print(f"    why {x['class']}: {x['why']}; traces to: "
+                      f"{x.get('traces_to') or 'nothing in the plan or ADR'}"
+                      + ("" if x.get("declared") else "; NOT declared by the implementor"))
+                if x.get("transitions"):
+                    for y in x["transitions"]:
+                        print(f"    {y['from']} --{y['on']}--> {y['to']}")
+                if x["status"] == "pending" and x.get("question"):
+                    print(f"    ask: {x['question']}  options: "
+                          f"{', '.join(x.get('options') or DESIGN_ANSWERS)}")
+                if x.get("answer"):
+                    print(f"    user: {x['answer']}: {x.get('note', '')}")
+    if not rows:
+        print("no pending decisions" if a.pending else "no agent-added designs found")
+
+
+def cmd_design(a):
+    """Record the user's answer to one agent-added design decision."""
+    items = load_designs(a.epic, a.feature)
+    x = items.get(a.id)
+    if not x:
+        die(f"{a.feature} has no design {a.id}; see `designs --epic {a.epic}`")
+    if x["status"] not in ("pending", "noted") and not a.force:
+        die(f"{a.feature}.{a.id} is already answered ({x['status']}); --force to change")
+    x.update(status={"keep": "kept", "change": "change", "remove": "remove"}[a.answer],
+             answer=a.answer, note=a.note, answered=now())
+    save_designs(a.epic, a.feature, items)
+    f = load_feature(a.epic, a.feature)
+    st = f.get("state")
+    left = pending_decisions(a.epic, a.feature)
+    redo = [y for y in items.values() if y["status"] in ("change", "remove")
+            and not y.get("sent")]
+    if redo and st in ("awaiting_decision", "passed"):
+        save_feature(a.epic, a.feature, state="changes_requested",
+                     design_reworks=f.get("design_reworks", 0) + 1)
+        nxt = "run `rework`: the implementor gets the user's direction"
+    elif not left and st == "awaiting_decision":
+        save_feature(a.epic, a.feature, state="passed")
+        nxt = "every decision kept: it passes and merges with its phase"
+    else:
+        nxt = (f"{len(left)} decision(s) still pending" if left else
+               f"feature is {st}; continue as usual")
+    print(f"{a.feature}.{a.id}: {a.answer}. next: {nxt}")
 
 
 def cmd_rework(a):
@@ -1069,6 +1228,12 @@ def cmd_rework(a):
     if not f.get("implementor"):
         die(f"no implementor dispatch recorded for {a.feature}")
     last = reviews_of(a.epic, a.feature)[-1]
+    if pending_decisions(a.epic, a.feature):
+        die(f"{a.feature} has design decisions waiting for the user; ask them and "
+            "record the answers with `design` first")
+    items = load_designs(a.epic, a.feature)
+    redo = [y for y in items.values() if y["status"] in ("change", "remove")
+            and not y.get("sent")]
     lines = [f"Review round {last['round']} of feature {a.feature}: "
              f"{last['verdict']}. {last['summary']}", "",
              "Fix every blocker and major finding below, within the plan. Commit, "
@@ -1077,6 +1242,12 @@ def cmd_rework(a):
     for x in last.get("findings") or []:
         lines.append(f"- [{x.get('severity')}] {x.get('file','')}: {x.get('summary','')}"
                      f" (plan {x.get('plan_ref','-')}). Fix: {x.get('fix','-')}")
+    if redo:
+        lines += ["", "The user decided on behaviour you added that the plan did not "
+                  "specify. Follow their direction exactly; it is now part of the plan:"]
+        for y in redo:
+            lines.append(f"- {y['id']} {y['summary']} ({y['where']}): the user chose "
+                         f"**{y['answer']}**. Their words: \"{y.get('note', '')}\"")
     if last.get("plan_gaps"):
         lines += ["", "Plan gaps the reviewer saw (do not act on these; the "
                   "coordinator handles them):"] + [f"- {g}" for g in last["plan_gaps"]]
@@ -1086,6 +1257,9 @@ def cmd_rework(a):
           f"{last['round']} findings", "--body-file", str(body)], a.dry_run)
     if not a.dry_run:
         save_feature(a.epic, a.feature, state="rework")
+        for y in redo:
+            y["sent"] = now()
+        save_designs(a.epic, a.feature, items)
     print(f"sent {len(last.get('findings') or [])} finding(s) to dispatch "
           f"{f['implementor']}")
 
@@ -1146,10 +1320,126 @@ def cmd_merge(a):
           + (f"; left out {', '.join(unsettled)}" if unsettled else ""),
           "--run", epic["run"]], a.dry_run)
     print(f"phase {a.phase} done; the next phase's implement tasks are ready")
+    record_adr(a.epic, ph, a.dry_run)
     if not a.keep_worktrees:
         for f in ph["features"]:
             if load_feature(a.epic, f["id"]).get("state") == "merged":
                 cleanup_feature(a.epic, f["id"], a.dry_run)
+
+
+# ---------------------------------------------------------------- ADR record
+# Every agent-added design of a merged feature goes into the epic's ADR, one
+# commit per phase on the epic branch. Without an ADR (imple-swarm run
+# without plan-swarm), one is created the first time there is something to
+# record.
+
+ADR_DIRS = ("docs/adr", "doc/adr", "docs/decisions", "adr", "docs/architecture/decisions")
+
+
+def find_adr_dir(ws):
+    return next((r for r in ADR_DIRS if (Path(ws) / r).is_dir()), "docs/adr")
+
+
+def next_adr_path(ws, title):
+    d = Path(ws) / find_adr_dir(ws)
+    d.mkdir(parents=True, exist_ok=True)
+    nums = [int(m.group(1)) for x in d.iterdir() if (m := re.match(r"(\d{3,4})-", x.name))]
+    num = (max(nums) + 1) if nums else 1
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60]
+    return d / f"{num:04d}-{slug}.md", num
+
+
+def add_to_section(text, heading, block):
+    """Append block at the end of `## heading`, creating the section at the end."""
+    m = re.search(rf"^## {re.escape(heading)}\s*$", text, re.M)
+    if not m:
+        return text.rstrip() + f"\n\n## {heading}\n\n{block.strip()}\n"
+    nxt = re.search(r"^## ", text[m.end():], re.M)
+    end = m.end() + nxt.start() if nxt else len(text)
+    head = text[:end].rstrip()
+    joint = ("\n" if head.splitlines()[-1].startswith("|") and block.lstrip().startswith("|")
+             else "\n\n")  # continue a table instead of starting a new one
+    return head + joint + block.strip() + "\n\n" + text[end:].lstrip()
+
+
+def cell(s):
+    return str(s or "-").replace("|", "\\|").replace("\n", " ")
+
+
+def record_adr(epic_slug, ph, dry):
+    d = state_dir(epic_slug)
+    epic = read_json(d / "epic.json")
+    todo = [(f, x) for f in ph["features"]
+            if load_feature(epic_slug, f["id"]).get("state") == "merged"
+            for x in load_designs(epic_slug, f["id"]).values() if not x.get("recorded")]
+    if not todo:
+        return
+    ws = epic["workspace"]
+    if epic.get("adr"):
+        path = Path(ws) / epic["adr"]
+    else:
+        path, num = next_adr_path(ws, f"implementation behaviours {epic['title']}")
+        path.write_text(
+            f"# {num:04d}. Implementation behaviours: {epic['title']}\n\n"
+            f"- **Status**: Accepted\n- **Date**: {now()[:10]}\n"
+            f"- **Implementation run**: imple-swarm `{epic_slug}`\n\n"
+            "## Context\n\nThis epic had no ADR. imple-swarm created this one to record "
+            "behaviour the implementing agents added that its plan did not specify, and "
+            "the user's decision on each.\n\n## Decision log\n\n"
+            "| Date | Question | Answer (user's words) | Effect on the ADR |\n"
+            "|---|---|---|---|\n\n## Implementation behaviours\n")
+        epic["adr"] = str(path.relative_to(ws))
+    text = path.read_text()
+    rows = ["| ID | Behaviour | Where | Kind | Class | Outcome |", "|---|---|---|---|---|---|"]
+    machines, log = [], []
+    for f, x in todo:
+        outcome = ({"kept": "kept by the user", "change": "changed per the user",
+                    "remove": "removed per the user"}.get(x["status"], "noted (supplement)"))
+        if x.get("note"):
+            outcome += f": \"{x['note']}\""
+        built = x.get("as_built") or {}
+        if built:
+            outcome += f". As built: {built.get('summary')}"
+        rows.append(f"| {f['id']}.{x['id']} | {cell(x['summary'])} | "
+                    f"`{cell(built.get('where') or x['where'])}` | "
+                    f"{x['kind']} | {x['class']} | {cell(outcome)} |")
+        sm = built if built.get("transitions") else x
+        if sm.get("transitions") and x["status"] != "remove":
+            machines += [f"#### {f['id']}.{x['id']} state machine"
+                         f"{' (as built after the change)' if sm is built else ''}: "
+                         f"{sm.get('summary') or x['summary']}", "",
+                         f"States: {', '.join(map(str, sm.get('states') or []))}", "",
+                         "| From | Event | To |", "|---|---|---|"] + [
+                f"| {cell(y['from'])} | {cell(y['on'])} | {cell(y['to'])} |"
+                for y in sm["transitions"]] + [""]
+        if x.get("answer"):
+            log.append(f"| {x['answered'][:10]} | Agent-added design {f['id']}.{x['id']}: "
+                       f"{cell(x['summary'])} | {x['answer']}: {cell(x.get('note'))} | "
+                       f"recorded under Implementation behaviours |")
+    block = "\n".join([f"### Phase {ph['id']}: {ph.get('title', '')} ({now()[:10]})", "",
+                        *rows, "", *machines])
+    text = add_to_section(text, "Implementation behaviours", block)
+    if log:
+        text = add_to_section(text, "Decision log", "\n".join(log)) if re.search(
+            r"^## Decision log", text, re.M) else text
+    rel = str(path.relative_to(ws))
+    print(f"ADR {rel}: recording {len(todo)} agent-added design(s) of phase {ph['id']}")
+    if dry:
+        return
+    path.write_text(text)
+    git("add", "--", rel, cwd=ws)
+    out, err = git("commit", "-q", "-m", f"docs(adr): record implementation behaviours "
+                   f"of {epic_slug} phase {ph['id']}", "--only", "--", rel, cwd=ws, check=True)
+    if out is None:
+        die(f"ADR commit failed: {err}", code=1)
+    sha = git("rev-parse", "HEAD", cwd=ws)
+    for f in {f["id"] for f, _ in todo}:
+        items = load_designs(epic_slug, f)
+        for x in items.values():
+            x["recorded"] = sha
+        save_designs(epic_slug, f, items)
+    write_json(d / "epic.json", epic)
+    print(f"committed {sha[:10]} on {epic['branch']}")
 
 
 # ---------------------------------------------------------------- deliver
@@ -1171,6 +1461,12 @@ def cmd_deliver(a):
     if open_ and not a.accept_unmerged:
         die(f"not every feature is merged into the epic branch: {', '.join(open_)}. "
             "Pass --accept-unmerged once the user decided to deliver without them")
+    waiting = [f"{f['id']}.{x['id']}" for ph in plan["phases"] for f in ph["features"]
+               if load_feature(a.epic, f["id"]).get("state") == "merged"
+               for x in load_designs(a.epic, f["id"]).values() if not x.get("recorded")]
+    if waiting:
+        die(f"agent-added designs not yet in the ADR: {', '.join(waiting)}. They are "
+            "recorded when their phase merges; re-run `merge` for that phase")
     if git("status", "--porcelain", cwd=ws) and not a.dry_run:
         die(f"epic workspace {ws} has uncommitted changes")
     eb, target, remote = dl["epic_branch"], dl["target"], dl.get("remote")
@@ -1352,8 +1648,11 @@ def cmd_status(a):
     for ph in plan["phases"]:
         for f in ph["features"]:
             st = load_feature(a.epic, f["id"])
+            ds = load_designs(a.epic, f["id"]).values()
+            pend = sum(1 for x in ds if x["status"] == "pending")
             print(f"{ph['id']:<6} {f['id']:<10} {st.get('state','planned'):<18} "
-                  f"rounds {len(reviews_of(a.epic, f['id']))}  {f['title']}")
+                  f"rounds {len(reviews_of(a.epic, f['id']))}  designs {len(ds)}"
+                  f"{f' ({pend} pending)' if pend else ''}  {f['title']}")
 
 
 def cmd_report(a):
@@ -1361,7 +1660,7 @@ def cmd_report(a):
     epic, plan = read_json(d / "epic.json"), load_plan(a.epic)
     maxr = load_config()["limits"]["max_review_rounds"]
     ws = epic["workspace"]
-    rows, details = [], []
+    rows, details, know = [], [], []
     count = {"ok": 0, "failed": 0, "other": 0}
     for ph in plan["phases"]:
         for f in ph["features"]:
@@ -1409,6 +1708,24 @@ def cmd_report(a):
                     f"environment shows “{g['env_shows']}” → "
                     f"{g.get('resolution') or 'unresolved'}" for g in gaps]
             details += det + [""]
+            for x in load_designs(a.epic, fid).values():
+                know.append(f"| {fid}.{x['id']} | {cell(x['summary'])} | `{cell(x['where'])}` | "
+                            f"{x['kind']} | {x['class']} | "
+                            f"{cell(x.get('answer') or x['status'])}"
+                            f"{': ' + cell(x.get('note')) if x.get('note') else ''}"
+                            f"{'. As built: ' + cell(x['as_built'].get('summary')) if x.get('as_built') else ''} | "
+                            f"{'yes' if x.get('declared') else '**no**'} | "
+                            f"{(x.get('recorded') or '-')[:10]} |")
+    know_sec = (["## What you should know", "",
+                 "Behaviour the agents added that the plan did not specify. *decision* "
+                 "items were put to you; *supplement* items fill in detail without "
+                 "changing your design. All are recorded in the ADR"
+                 + (f" (`{epic['adr']}`)" if epic.get("adr") else "") + " when their phase "
+                 "merges. *Declared* = the implementor reported it itself.", "",
+                 "| ID | Behaviour | Where | Kind | Class | Outcome | Declared | ADR commit |",
+                 "|---|---|---|---|---|---|---|---|", *know, ""] if know else
+                ["## What you should know", "", "The reviewers found no behaviour beyond "
+                 "the plan.", ""])
     lines = [f"# Swarm report: {epic['title']}", "",
              f"Epic `{a.epic}` · branch `{epic['branch']}` at "
              f"`{git('rev-parse', '--short', 'HEAD', cwd=ws) or '?'}` · {now()}", "",
@@ -1421,7 +1738,8 @@ def cmd_report(a):
              "**Trust**: *high* = passed the first review, no gaps, and the reviewer ran "
              "on a different harness or model than the implementor; *medium* = passed, "
              "but after rework, with gaps, or with a same-model reviewer; *low* = did not "
-             "pass review; *-* = not reviewed yet.", "", "## Per feature", "", *details]
+             "pass review; *-* = not reviewed yet.", "", *know_sec,
+             "## Per feature", "", *details]
     out = d / "report.md"
     out.write_text("\n".join(lines))
     print(out.read_text() if a.print else out)
@@ -1492,6 +1810,13 @@ def main():
     c.add_argument("--accept-unmerged", action="store_true")
     c.add_argument("--keep-worktrees", action="store_true",
                    help="skip cleanup of the merged features")
+    c = cmd("designs", cmd_designs)
+    c.add_argument("--pending", action="store_true")
+    c = cmd("design", cmd_design, feature=True)
+    c.add_argument("--id", required=True, help="design id, e.g. D2")
+    c.add_argument("--answer", required=True, choices=DESIGN_ANSWERS)
+    c.add_argument("--note", required=True, help="the user's words")
+    c.add_argument("--force", action="store_true", help="change an earlier answer")
     c = cmd("deliver", cmd_deliver, dry=True)
     c.add_argument("--accept-unmerged", action="store_true")
     c.add_argument("--push", action="store_true",

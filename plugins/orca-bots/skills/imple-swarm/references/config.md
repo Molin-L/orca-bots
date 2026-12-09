@@ -128,6 +128,9 @@ context between rounds.
 
 `planned → implementing → reviewing → passed | changes_requested | review_failed`,
 `changes_requested → rework → reviewing`, `passed | accepted → merged`.
+A pass with agent-added design decisions open goes to `awaiting_decision`.
+It moves to `passed` when the user keeps every one, or to
+`changes_requested` when they change or remove any.
 The user may also set `accepted`, `abandoned` or `blocked`
 (`feature-status`).
 
