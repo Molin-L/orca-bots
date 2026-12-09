@@ -17,6 +17,7 @@ drives this; roles call `gap` and `review`. Subcommands:
   ready --epic SLUG             features whose implement task is ready
   launch ROLE --epic SLUG ...   start planner | implementor | reviewer
   rework --epic --feature       send the last review's findings to the implementor
+                                (--drop N --why: strike an over-design finding)
   review --epic --feature       record one review round (reviewer calls this)
   gap --epic --feature ...      record a plan-vs-environment gap
   designs --epic [--pending]    agent-added designs the reviewers found
@@ -1059,6 +1060,40 @@ def pending_decisions(epic, feature):
     return [x for x in load_designs(epic, feature).values() if x["status"] == "pending"]
 
 
+FINDING_BASES = ("plan", "fact")
+
+
+def check_grounded(findings, gaps):
+    """A finding stands on the plan or on a fact; an opinion is not a finding."""
+    errs = []
+    for i, x in enumerate(findings):
+        tag = f"findings[{i}]"
+        if x.get("basis") not in FINDING_BASES:
+            errs.append(f"{tag}: basis must be one of {FINDING_BASES}; a finding "
+                        "that is neither a plan violation nor a demonstrated fault is "
+                        "not a finding (drop it)")
+        elif x["basis"] == "plan" and not x.get("plan_ref"):
+            errs.append(f"{tag}: basis plan needs the plan_ref it violates")
+        elif x["basis"] == "fact" and not x.get("evidence"):
+            errs.append(f"{tag}: basis fact needs evidence (failing command and its "
+                        "output, or a reproduction)")
+    if not isinstance(gaps, list):
+        return errs + ["plan_gaps must be a list"]
+    for i, g in enumerate(gaps):
+        if not isinstance(g, dict) or not g.get("plan_ref") or not g.get("evidence"):
+            errs.append(f"plan_gaps[{i}]: needs plan_ref, plan_says and evidence; a "
+                        "plan gap is a fact that the plan cannot meet its acceptance, "
+                        "not a design opinion")
+    return errs
+
+
+def fmt_gap(g):
+    if not isinstance(g, dict):
+        return str(g)
+    return (f"{g.get('plan_ref')}: plan says “{g.get('plan_says', '')}”; "
+            f"evidence: {g.get('evidence')}")
+
+
 def check_designs(items, known):
     errs = []
     if not isinstance(items, list):
@@ -1081,6 +1116,10 @@ def check_designs(items, known):
         for k in ("summary", "where", "why"):
             if not x.get(k):
                 errs.append(f"{tag}: {k} is required")
+        if x.get("class") == "decision" and not x.get("traces_to"):
+            errs.append(f"{tag}: a decision must trace to the plan task or ADR section "
+                        "that needed it; behaviour the plan does not need is "
+                        "over-design: report it as a finding to remove, not a decision")
         if x.get("kind") == "state_machine":
             tr = x.get("transitions")
             if not x.get("states") or not isinstance(tr, list) or not tr or not all(
@@ -1127,6 +1166,8 @@ def cmd_review(a):
     elif rec.get("verdict") == "pass" and any(
             x.get("severity") in ("blocker", "major") for x in rec["findings"]):
         errs.append("a pass verdict cannot carry blocker or major findings")
+    else:
+        errs += check_grounded(rec["findings"], rec.get("plan_gaps") or [])
     if not rec.get("summary"):
         errs.append("summary is required")
     if "agent_designs" not in rec:
@@ -1234,14 +1275,38 @@ def cmd_rework(a):
     items = load_designs(a.epic, a.feature)
     redo = [y for y in items.values() if y["status"] in ("change", "remove")
             and not y.get("sent")]
+    if a.drop:
+        found = last.get("findings") or []
+        if not a.why:
+            die("--drop needs --why: the plan ref showing the finding asks for more "
+                "than the plan")
+        bad = [n for n in a.drop if not 1 <= n <= len(found)]
+        if bad:
+            die(f"no finding number {bad}; round {last['round']} has {len(found)}")
+        kept = [x for i, x in enumerate(found, 1) if i not in a.drop]
+        dropped = [x for i, x in enumerate(found, 1) if i in a.drop]
+        last.setdefault("dropped", []).extend(
+            dict(x, dropped_by="coordinator", why=a.why, at=now()) for x in dropped)
+        last["findings"] = kept
+        print(f"dropped {len(dropped)} over-design finding(s): {a.why}")
+        if not redo and not any(x.get("severity") in ("blocker", "major") for x in kept):
+            if not a.dry_run:
+                write_json(fdir(a.epic, a.feature) / f"review-{last['round']}.json", last)
+                save_feature(a.epic, a.feature, state="passed")
+            print(f"{a.feature}: no blocker or major finding left -> passed; it merges "
+                  "with its phase")
+            return
     lines = [f"Review round {last['round']} of feature {a.feature}: "
              f"{last['verdict']}. {last['summary']}", "",
-             "Fix every blocker and major finding below, within the plan. Commit, "
-             "then report done again with worker_done. If a fix needs an "
-             "architecture decision, ask instead of deciding.", ""]
+             "Fix every blocker and major finding below, within the plan. Do only "
+             "what each finding asks: add no other handling, options, checks or "
+             "hardening. Commit, then report done again with worker_done. If a fix "
+             "needs an architecture decision, ask instead of deciding.", ""]
     for x in last.get("findings") or []:
         lines.append(f"- [{x.get('severity')}] {x.get('file','')}: {x.get('summary','')}"
-                     f" (plan {x.get('plan_ref','-')}). Fix: {x.get('fix','-')}")
+                     f" (plan {x.get('plan_ref','-')}"
+                     + (f"; evidence: {x['evidence']}" if x.get("evidence") else "")
+                     + f"). Fix: {x.get('fix','-')}")
     if redo:
         lines += ["", "The user decided on behaviour you added that the plan did not "
                   "specify. Follow their direction exactly; it is now part of the plan:"]
@@ -1250,12 +1315,14 @@ def cmd_rework(a):
                          f"**{y['answer']}**. Their words: \"{y.get('note', '')}\"")
     if last.get("plan_gaps"):
         lines += ["", "Plan gaps the reviewer saw (do not act on these; the "
-                  "coordinator handles them):"] + [f"- {g}" for g in last["plan_gaps"]]
+                  "coordinator handles them):"] + [f"- {fmt_gap(g)}" for g in last["plan_gaps"]]
     body = write_brief(a.epic, f"rework-{a.feature}-r{last['round']}", "\n".join(lines))
     orca(["orchestration", "send", "--to", f"dispatch:{f['implementor']}",
           "--type", "handoff", "--subject", f"{a.feature}: review round "
           f"{last['round']} findings", "--body-file", str(body)], a.dry_run)
     if not a.dry_run:
+        if a.drop:  # saved only once the send went through, so a retry sees the same numbers
+            write_json(fdir(a.epic, a.feature) / f"review-{last['round']}.json", last)
         save_feature(a.epic, a.feature, state="rework")
         for y in redo:
             y["sent"] = now()
@@ -1701,7 +1768,10 @@ def cmd_report(a):
                     det.append(f"- [{x.get('severity')}] {x.get('summary', '')} "
                                f"({x.get('file', '')}; plan {x.get('plan_ref', '-')})")
                 for g in r.get("plan_gaps") or []:
-                    det.append(f"- [plan gap] {g}")
+                    det.append(f"- [plan gap] {fmt_gap(g)}")
+                for x in r.get("dropped") or []:
+                    det.append(f"- [dropped as over-design] {x.get('summary', '')} "
+                               f"({x.get('why', '')})")
             if gaps:
                 det += ["", "Gaps raised:"] + [
                     f"- by {g['by']} at {g['plan_ref']}: plan says “{g['plan_says']}”, "
@@ -1792,15 +1862,20 @@ def main():
     c.add_argument("role", choices=ROLES)
     c.add_argument("--feature")
     c.add_argument("--spec-file", help="planner: the request; others: extra notes")
-    cmd("rework", cmd_rework, feature=True, dry=True)
+    c = cmd("rework", cmd_rework, feature=True, dry=True)
+    c.add_argument("--drop", type=int, action="append", default=[],
+                   help="1-based number of a finding that asks for more than the "
+                        "plan; it is not sent (repeatable)")
+    c.add_argument("--why", help="with --drop: the plan ref that shows it is over-design")
     cmd("review", cmd_review, feature=True).add_argument("--file", required=True)
     c = cmd("gap", cmd_gap, feature=True)
     c.add_argument("--by", required=True, choices=["implementor", "reviewer", "coordinator"])
     c.add_argument("--plan-ref", required=True)
     c.add_argument("--plan-says", required=True)
     c.add_argument("--env-shows", required=True)
-    c.add_argument("--kind", default="plan-vs-env",
-                   choices=["plan-vs-env", "plan-ambiguous", "plan-wrong"])
+    c.add_argument("--kind", default="fact", choices=["clarification", "fact"],
+                   help="clarification: the plan reads two ways; fact: the code or "
+                        "environment contradicts the plan (evidence in --env-shows)")
     c.add_argument("--resolution")
     c = cmd("feature-status", cmd_feature_status, feature=True)
     c.add_argument("--status", required=True, choices=["blocked", "abandoned", "accepted"])

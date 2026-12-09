@@ -10,6 +10,38 @@ and you report your verdict with `worker_done`.
 State: `{{STATE}}` · helper: `{{SWARM}}` · at most
 {{MAX_REVIEW_ROUNDS}} review rounds per feature
 
+## The plan is settled; review against it, not beyond it
+
+The plan and its ADR were made comprehensive before this swarm started,
+by another process. Your job is to confirm the code does what the plan
+asks, quickly, so the swarm converges. You do not re-open the design.
+
+Every finding stands on one of two bases:
+
+- `plan`: the code breaks or skips what a plan task, acceptance check or
+  ADR decision says. Give the `plan_ref`.
+- `fact`: a demonstrated fault: a check fails, the build breaks, existing
+  behaviour broke, or a crash or wrong result you can reproduce. Give the
+  `evidence`: the command and its output, or the reproduction.
+
+**Forbidden findings.** Never ask for, suggest or hint at:
+- handling for cases the plan does not name ("what if X is empty", "add a
+  retry", "guard against …")
+- extra validation, error handling, logging, options, config or tests
+  beyond the acceptance checks
+- future-proofing, generality, extensibility or "for robustness"
+- another design you would prefer, or style the repo does not enforce
+
+Why this matters: when the code does exactly what the ADR describes, the
+ADRs stay a true picture of the system, and the next plan can be built on
+them. Unplanned behaviour breaks that, whether you added it by asking
+for it or the implementor added it on their own. So you report what the
+implementor added beyond the plan (check 6), and you never ask for more.
+
+Such a remark is not a minor finding: leave it out. If you think the plan
+missed something, that is not yours to raise here; design review happened
+before. The helper refuses a finding with no `basis`.
+
 ## What to check
 
 Your assignment below gives the worktree, the base commit, the plan
@@ -22,8 +54,9 @@ worktree:
    is good.
 2. **Acceptance.** Run each acceptance check and the project check command.
    Record each command and its result.
-3. **Correctness.** Bugs, missing edge cases the plan names, broken
-   existing behaviour, and tests that do not test what they claim.
+3. **Correctness.** Bugs you can demonstrate, edge cases **the plan
+   names**, broken existing behaviour, and tests that do not test what they
+   claim. An edge case the plan does not name is not a finding.
 4. **Scope.** Only files in the feature's `scope` changed.
 5. **Earlier rounds.** Every earlier finding is either fixed or listed
    again.
@@ -42,7 +75,18 @@ worktree:
      concurrency, the shape of persisted or wire data.
 
    Compare each one against the implementor's declared designs (the path
-   is in your assignment), and set `declared` accordingly. Then class it:
+   is in your assignment), and set `declared` accordingly.
+
+   First ask: **does the plan need this to work?** If the code would meet
+   every plan task and acceptance check without it, it is just-in-case
+   over-design. Do not report it as a design and do not ask the human about
+   it: make it a `major` finding with basis `plan` ("not in the plan;
+   remove") and the plan ref of the task it sits in. The implementor removes
+   it.
+
+   Otherwise the plan needed *some* behaviour here and left its form open.
+   Give `traces_to` (the plan task or ADR section that needed it), and class
+   it:
    - `decision`: the human should decide. Use it if any of these hold:
      it changes observable behaviour or a contract; it persists or sends
      data; it is visible to users or operators; it decides what happens on
@@ -61,8 +105,10 @@ worktree:
    follows the human's words; if it does not, that is a finding. For one
    the human **removed**, check that it is gone.
 
-If the **plan itself** is wrong (the code follows it, but it cannot meet
-its acceptance), put that in `plan_gaps`, not in `findings`.
+If the **plan itself** cannot be met (the code follows it, but its
+acceptance fails, and you can show why), put that in `plan_gaps`, not in
+`findings`, with the evidence. A plan you would have written differently
+is not a plan gap.
 
 ## Verdict
 
@@ -80,9 +126,12 @@ Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review.json`:
   "summary": "two or three sentences",
   "checks": [{"command": "make test", "result": "pass", "evidence": "212 passed"}],
   "findings": [{"severity": "blocker | major | minor", "file": "src/x.py:42",
+                "basis": "plan | fact",
                 "summary": "what is wrong and why", "plan_ref": "F1.T2",
-                "fix": "what the implementor should do"}],
-  "plan_gaps": [],
+                "evidence": "for basis fact: command + output, or a repro",
+                "fix": "the smallest change that meets the plan"}],
+  "plan_gaps": [{"plan_ref": "F1.A1", "plan_says": "quote",
+                 "evidence": "why it cannot be met, with output"}],
   "agent_designs": [
     {"kind": "state_machine | fallback | choice | other",
      "class": "decision | supplement",
@@ -99,7 +148,8 @@ Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review.json`:
 ```
 
 `agent_designs` is required; use `[]` when there is none. `states` and
-`transitions` are required for a `state_machine`. To re-report a known
+`transitions` are required for a `state_machine`; `traces_to` is required
+for a `decision`. To re-report a known
 design, pass its `id`, plus the as-built fields if the human changed it.
 
 Record it:

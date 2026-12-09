@@ -27,6 +27,16 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · planning run `{{EPIC}}`
   report them as an `alternative` and state each option's trade-off. Do not
   choose between them.
 
+## Earlier ADRs describe the code
+
+Swarms build exactly what an ADR describes, and record every behaviour
+they had to add in its **Implementation behaviours** section. Read the
+accepted ADRs that cover your area, including that section, as the
+expected behaviour of the code, and check the draft against them. Where
+the code does something no ADR describes (a status field, a retry loop, a
+fallback), report it as a `new_fact`. That is behaviour the plan cannot
+rest on until an ADR records it.
+
 ## What to report
 
 For each claim and question in your area, plus anything new you find that

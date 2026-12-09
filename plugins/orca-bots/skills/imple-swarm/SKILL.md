@@ -22,6 +22,42 @@ supplies the mechanics: being woken, `reply`, escalations, `worker_done`.
 **Load it now** and follow it for anything below that does not say
 otherwise.
 
+## Your first duty: keep the swarm on the plan
+
+The design was made comprehensive **before** this swarm, by another
+process. The user's team develops in fast, parallel shards; this swarm
+exists to build what the plan asks, and to converge. If every role may
+challenge the plan, it never converges.
+
+This is also a **positive feedback loop**, and it is why the rules below
+are strict. When the code does exactly what the ADR describes, and nothing
+more, the code has no implicit state machines and no hidden behaviour. The
+ADRs then describe the system truthfully, so the next planner can trust
+them and write a more feasible plan, which in turn leaves implementors
+less to invent. Every just-in-case branch breaks the loop: the ADRs stop
+describing the code, and every plan after that rests on guesses. So:
+
+- **Only the user and the planner change the plan.** Implementors and
+  reviewers do not challenge it. They may raise only:
+  - a **clarification**: a plan statement reads two ways (quoted)
+  - a **fact**: the code or environment contradicts the plan, or the plan
+    cannot meet its acceptance, with evidence (paths, command output)
+- **Filter everything else out.** Before you relay a question, send a
+  rework, or ask the user anything, check each item:
+  - a design question, a "should we also handle …", an option the plan
+    did not leave open, or a "what if" without a demonstrated fault: do
+    **not** pass it on and do **not** ask the user. Reply to the worker:
+    "Out of scope: build what the plan says (<plan ref>)."
+  - a reviewer finding that asks for handling, validation, retries,
+    options, tests or robustness the plan does not name is over-design.
+    It is not a finding. Leave it out of the rework (see below).
+- **Just-in-case code is removed, not discussed.** Behaviour the plan does
+  not need is a scope violation; the implementor removes it. Only behaviour
+  the plan needed but left open is a design the user may be asked about.
+- Watch for drift on every wake: work outside the feature's scope, a
+  rework growing the code instead of fixing it, or the same finding coming
+  back. Stop it at once by pointing at the plan.
+
 `SWARM` means `python3 <skill-dir>/scripts/swarm.py`. `<skill-dir>` is the
 directory holding this file (`${CLAUDE_PLUGIN_ROOT}/skills/imple-swarm`
 under Claude Code). Every `orca` call it makes uses
@@ -112,7 +148,7 @@ Handle each wake by what woke you:
 | reviewer reports done | read what `review` printed (it is in `SWARM status`) |
 | ↳ `passed` | nothing; it merges with its phase |
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs the user: see "Agent-added design" below |
-| ↳ `changes_requested` | first settle any pending decisions (below), then `SWARM rework --epic <slug> --feature <F>` sends the findings and the user's design answers to the same implementor; review again when it reports |
+| ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and the user's design answers to the same implementor; review again when it reports |
 | ↳ `review_failed` | ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`) |
 | implementor `ask` | see "Gaps" below |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
@@ -126,8 +162,12 @@ not decide:
 - unstated choices: timeouts, limits, ordering, caching, the shape of
   persisted data
 
-Each one is classed as a `decision` or a `supplement`. A *decision* is one
-the user should make; *supplements* only fill in detail.
+Behaviour the plan does not need at all is over-design: the reviewer
+reports it as a finding, and the implementor removes it. Nobody asks the
+user about it. What remains is behaviour the plan needed but left open,
+and each one is classed as a `decision` or a `supplement`. A *decision* is
+one the user should make; *supplements* only fill in detail. A decision
+must name the plan task or ADR section that needed it.
 `SWARM designs --epic <slug> --pending` lists the open decisions.
 
 - Ask the user about each **decision as soon as its review lands**, one
@@ -151,16 +191,19 @@ the user should make; *supplements* only fill in detail.
 - Every design, of both classes, is **recorded in the ADR** when its phase
   merges (see Phase end). Never record one yourself by hand.
 
-**Gaps.** An implementor that hits a plan-versus-environment gap records it
-and asks you.
+**Gaps.** An implementor that hits a plan-versus-environment gap, or a
+plan statement that reads two ways, records it and asks you. Anything
+else it asks (a design idea, an extra case, an option) gets "Out of scope:
+build what the plan says", and never reaches the user.
 
 - If the plan or its decisions already answer it, reply with the
   reference.
 - If it is an implementation detail inside the feature's scope, reply with
   the smallest answer consistent with the plan.
 - If it touches architecture (an interface, the data model, a dependency,
-  or another feature's scope), ask the user word for word, or relaunch the
-  planner for a bigger change. Then reply.
+  or another feature's scope) **and** the evidence shows the plan cannot be
+  built as written, ask the user word for word, or relaunch the planner for
+  a bigger change. Then reply.
 
 Record every answer with `SWARM gap … --by coordinator --resolution "…"`.
 
@@ -234,7 +277,10 @@ The planner's session is released when the plan is approved.
 - Never commit, merge or push to the target or default branch yourself.
   Work lands only on the epic branch, and reaches the target only through
   `SWARM deliver`, the way the user chose at init.
-- Questions the plan cannot answer go to the user, word for word.
+- Implementors and reviewers never challenge the plan. Only clarifications
+  and evidence-backed facts pass your filter, and only those the plan
+  cannot answer go to the user, word for word. Design ideas, "what if"
+  cases and over-design feedback stop with you.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool
   (`AskUserQuestion` in Claude Code; in pi, `question` for one question

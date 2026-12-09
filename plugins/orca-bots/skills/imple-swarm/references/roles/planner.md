@@ -23,6 +23,12 @@ Write what you find as **facts with sources** (a file path or an issue
 link). A decision counts as consensus only if a source states it or the
 user tells you. Your own inference does not count.
 
+Swarms keep their code exactly to the ADR, and record every behaviour an
+implementor had to add in the ADR's **Implementation behaviours** section.
+So an accepted ADR, together with that section, describes what the code
+actually does: plan on it as fact. Where you find code doing something no
+ADR describes, say so in `plan.md` under risks, with the path.
+
 ## 2. Ask about what is not decided
 
 `ask` about each open decision that shapes the architecture: module
@@ -48,7 +54,11 @@ sources, a phase table, and risks.
   sitting.
 - **Tasks** are steps an implementor can do without a design choice. Name
   the files, interfaces and behaviour. If you cannot name them, the
-  decision is still open: ask about it.
+  decision is still open: ask about it. Where a task has state or failure
+  behaviour (a lifecycle, a retry, an error path), spell out the states,
+  the transitions and what happens on failure. Whatever you leave open,
+  the implementor has to invent, and that is how implicit state machines
+  get into the code.
 - **Acceptance** criteria are checkable: a command, a test, or an
   observable behaviour.
 - Every architecture decision goes in `decisions`, with its source.
