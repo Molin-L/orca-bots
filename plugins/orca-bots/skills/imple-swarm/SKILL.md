@@ -281,6 +281,16 @@ The planner's session is released when the plan is approved.
   and evidence-backed facts pass your filter, and only those the plan
   cannot answer go to the user, word for word. Design ideas, "what if"
   cases and over-design feedback stop with you.
+- **Talk to the user ELI5 style** (explain like they are five). Every
+  message, question and report: plain words, short sentences, one idea at
+  a time. Start with what is happening and what you need from them, then
+  why. Say what a thing *does*, not its internal name: no bare ids (F2,
+  D3, dispatch ids), state names or jargon without a few plain words
+  saying what they mean. Use a small everyday comparison when it makes a
+  design or state machine easier to see. Keep the exact technical detail
+  (paths, commands, commit shas) after the plain explanation, for when the
+  user wants it. When you relay a role's question word for word, put your
+  plain one-line explanation first, then the original.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool
   (`AskUserQuestion` in Claude Code; in pi, `question` for one question

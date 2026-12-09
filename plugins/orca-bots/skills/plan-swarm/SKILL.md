@@ -171,6 +171,16 @@ better, say so in your recommendation, and still let the user choose.
 
 - The ADR is the single source of truth. Findings and answers only count
   once they are in it.
+- **Talk to the user ELI5 style** (explain like they are five). Every
+  message, question and report: plain words, short sentences, one idea at
+  a time. Start with what is happening and what you need from them, then
+  why. Say what a thing *does*, not its internal name: no bare ids (F2,
+  D3, dispatch ids), state names or jargon without a few plain words
+  saying what they mean. Use a small everyday comparison when it makes a
+  design or state machine easier to see. Keep the exact technical detail
+  (paths, commands, commit shas) after the plain explanation, for when the
+  user wants it. When you relay a role's question word for word, put your
+  plain one-line explanation first, then the original.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool
   (`AskUserQuestion` in Claude Code; in pi, `question` for one question
