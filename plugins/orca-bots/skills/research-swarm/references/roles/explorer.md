@@ -32,6 +32,14 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · experiment `{{FEATURE}}`
 - **Judge against the prediction as written.** `supports` or `refutes`
   only when the result matches what the prediction says; anything else
   is `inconclusive`. Do not stretch it.
+- **Quote exactly.** Cite code as `path:line "exact text"` (or
+  `path:12-14` for a span), copied from the file. The helper checks every
+  such quote against the file and refuses the result if one does not
+  match, so never paraphrase inside the quotes.
+- **If your experiment `confirms` an earlier result**, do not read that
+  result or its data before you have finished measuring. Run the method on
+  the held-out inputs named in `holdout`, and judge against the
+  prediction as written.
 - **Report surprises.** Anything unexpected that bears on the question
   goes under `surprises`, with evidence, even when it fits no
   hypothesis. Do not investigate it further: the lead decides.

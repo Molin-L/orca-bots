@@ -15,8 +15,8 @@ Why it matters, and the decision this answer informs, in the user's words.
 The answer in two or three plain sentences, and how sure we are (low,
 medium or high confidence), and why.
 
-| Success criterion | Met | Evidence |
-|---|---|---|
+| Success criterion | Met | Evidence | Confirmed on held-out inputs by |
+|---|---|---|---|
 
 ## Findings
 
@@ -36,8 +36,8 @@ settle it.
 
 ## Hypotheses
 
-| ID | Hypothesis | Final status | Confidence | Evidence |
-|---|---|---|---|---|
+| ID | Hypothesis | Oracle (ceiling) | Final status | Confidence | Evidence |
+|---|---|---|---|---|---|
 
 ## Waves
 

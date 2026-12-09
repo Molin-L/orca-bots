@@ -127,9 +127,34 @@ def add_hypotheses(epic, items, new, wave, errs):
             errs.append(f"hypothesis {h['id']} already exists")
         elif not h.get("statement") or not h.get("why"):
             errs.append(f"hypothesis {h.get('id')}: statement and why are required")
+        elif h.get("oracle") is not None and check_oracle(h["oracle"], h["id"], errs):
+            pass
         else:
             items[h["id"]] = {"id": h["id"], "statement": h["statement"], "why": h["why"],
-                              "status": "open", "since_wave": wave, "history": []}
+                              "status": "open", "since_wave": wave, "history": [],
+                              "oracle": h.get("oracle")}
+
+
+ORACLE_VERDICTS = ("pursue", "prune")
+
+
+def check_oracle(o, hid, errs):
+    """An oracle is the best case: what settling this hypothesis could gain at
+    most, estimated from data we already have, before any budget is spent.
+    Returns True when it is invalid (errors appended)."""
+    n = len(errs)
+    if not isinstance(o, dict):
+        errs.append(f"{hid}: oracle must be {{ceiling, basis, verdict}}")
+        return True
+    if not o.get("ceiling"):
+        errs.append(f"{hid}: oracle.ceiling is required: the most this hypothesis could "
+                    "explain or gain if fully true, as a number where possible")
+    if not o.get("basis"):
+        errs.append(f"{hid}: oracle.basis is required: the existing data the ceiling "
+                    "comes from (w<n>/<id>, or a path, query or dashboard)")
+    if o.get("verdict") not in ORACLE_VERDICTS:
+        errs.append(f"{hid}: oracle.verdict must be one of {ORACLE_VERDICTS}")
+    return len(errs) > n
 
 
 def scope_of(epic):
@@ -213,12 +238,24 @@ def validate_wave(epic, wv, items):
         if x.get("kind") not in EXP_KINDS:
             errs.append(f"{tag}: kind must be one of {EXP_KINDS}")
         h = x.get("hypothesis")
+        conf = x.get("confirms")
         if h not in items:
             errs.append(f"{tag}: hypothesis {h!r} is not in the register (add it "
                         "under new_hypotheses)")
+        elif conf:
+            errs += check_confirmation(epic, tag, x, items[h])
         elif items[h]["status"] not in ("open", "inconclusive"):
             errs.append(f"{tag}: {h} is already {items[h]['status']}; test an open one, "
-                        "or say in a new hypothesis what is left to learn")
+                        "confirm a supported one on held-out inputs (`confirms`), or say "
+                        "in a new hypothesis what is left to learn")
+        elif x.get("kind") == "experiment":
+            o = items[h].get("oracle")
+            if not o:
+                errs.append(f"{tag}: {h} has no oracle yet. Estimate its ceiling from "
+                            "existing data first (an `explore`, or `oracles` in the "
+                            "analysis) before spending an experiment on it")
+            elif o["verdict"] == "prune":
+                errs.append(f"{tag}: {h}'s oracle says prune ({o['ceiling']})")
         for k in ("question", "method"):
             if not x.get(k):
                 errs.append(f"{tag}: {k} is required")
@@ -232,6 +269,34 @@ def validate_wave(epic, wv, items):
                     errs.append(f"{tag}: an experiment needs `{k}`")
         if not isinstance(x.get("timebox_min"), (int, float)) or x["timebox_min"] <= 0:
             errs.append(f"{tag}: timebox_min (minutes) is required")
+    return errs
+
+
+def all_results(epic):
+    return {f"w{r['wave']}/{r['exp']}": r for p in
+            (sw.state_dir(epic) / "waves").glob("*/result-*.json") for r in [read_json(p)]}
+
+
+def check_confirmation(epic, tag, x, h):
+    """A held-out confirmation re-tests a supported result on inputs the
+    original result never used, in a fresh session."""
+    errs, res = [], all_results(epic)
+    if h["status"] not in ("supported", "open", "inconclusive"):
+        errs.append(f"{tag}: {h['id']} is {h['status']}; there is nothing to confirm")
+    refs = x["confirms"] if isinstance(x["confirms"], list) else [x["confirms"]]
+    for ref in refs:
+        r = res.get(ref)
+        if not r:
+            errs.append(f"{tag}: confirms {ref!r}, which is not a recorded result")
+        elif r.get("hypothesis") != h["id"] or r.get("outcome") != "supports":
+            errs.append(f"{tag}: {ref} did not support {h['id']}; only a supporting "
+                        "result needs confirming")
+        elif r.get("confirms"):
+            errs.append(f"{tag}: {ref} is itself a confirmation")
+    if not x.get("holdout"):
+        errs.append(f"{tag}: a confirmation needs `holdout`: how its inputs differ from "
+                    "the ones the original result used (other data, queries, machine, "
+                    "commit). The same inputs again is a re-run, not a confirmation")
     return errs
 
 
@@ -362,6 +427,15 @@ def cmd_result(a):
         errs.append("blocked_by is required: what stopped the method, with evidence")
     if not isinstance(r.get("surprises", []), list):
         errs.append("surprises must be a list")
+    workers = read_json(wd / "workers.json", default={})
+    roots = [p for p in ((workers.get(a.exp) or {}).get("worktree_path"),
+                         epic_json(a.epic)["workspace"]) if p]
+    for i, o in enumerate(obs or []) if isinstance(obs, list) else []:
+        for ev in o.get("evidence") or []:
+            errs += [f"observations[{i}]: {m}" for m in check_quote(str(ev), roots)]
+    for p in r.get("artefacts") or []:
+        if not Path(p).is_file():
+            errs.append(f"artefact {p} does not exist (give absolute paths)")
     if errs:
         die("; ".join(errs))
     keep = wd / "artefacts" / a.exp
@@ -371,11 +445,45 @@ def cmd_result(a):
             keep.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, keep / src.name)
     r.update(exp=a.exp, wave=a.wave, kind=x["kind"], hypothesis=x["hypothesis"],
-             recorded=now())
+             confirms=x.get("confirms"), recorded=now())
     write_json(wd / f"result-{a.exp}.json", r)
     print(f"wave {a.wave} {a.exp}: {r['status']}"
           + (f", {r['outcome']} {x['hypothesis']}" if r.get("outcome") else "")
           + (f"; {len(r.get('surprises') or [])} surprise(s)" if r.get("surprises") else ""))
+
+
+QUOTE_RE = re.compile(
+    r"(?P<path>[\w./~-]*[\w-]\.[A-Za-z0-9]+|[\w./~-]+/[\w.-]+):(?P<l1>\d+)"
+    r"(?:-(?P<l2>\d+))?\s*[`\"\u201c](?P<q>[^`\"\u201d]{3,})[`\"\u201d]")
+QUOTE_SLACK = 2  # lines either side; files move a little between read and record
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def check_quote(ev, roots):
+    """`path:line "quote"` evidence must be true: the file exists in the
+    research worktree (or the worker's own) and holds the quote at that line."""
+    errs = []
+    for m in QUOTE_RE.finditer(ev):
+        rel = os.path.expanduser(m["path"])
+        cands = [Path(rel)] if os.path.isabs(rel) else [Path(r) / rel for r in roots]
+        f = next((c for c in cands if c.is_file()), None)
+        if not f:
+            errs.append(f"cited file {m['path']} does not exist")
+            continue
+        lines = f.read_text(errors="replace").splitlines()
+        l1 = int(m["l1"])
+        l2 = int(m["l2"] or l1)
+        if l1 < 1 or l1 > len(lines):
+            errs.append(f"{m['path']}:{l1} is past the end of the file ({len(lines)} lines)")
+            continue
+        lo, hi = max(0, l1 - 1 - QUOTE_SLACK), min(len(lines), l2 + QUOTE_SLACK)
+        if norm(m["q"]) not in norm(" ".join(lines[lo:hi])):
+            errs.append(f"{m['path']}:{m['l1']} does not contain the quoted text "
+                        f"\"{m['q'][:60]}\"; quote the file exactly")
+    return errs
 
 
 def wave_state(epic, w):
@@ -458,8 +566,7 @@ def cmd_close_wave(a):
     items = load_h(a.epic)
     s = scope_of(a.epic)
     errs = []
-    known = {f"w{r['wave']}/{r['exp']}" for p in (sw.state_dir(a.epic) / "waves").glob(
-        "*/result-*.json") for r in [read_json(p)]}
+    known = set(all_results(a.epic))
     if an.get("verdict") not in VERDICTS:
         errs.append(f"verdict must be one of {VERDICTS}")
     if not an.get("summary"):
@@ -479,6 +586,29 @@ def cmd_close_wave(a):
                 errs.append(f"updates[{i}]: `{b}` is not a recorded result "
                             "(use w<wave>/<experiment id>)")
     add_hypotheses(a.epic, items, an.get("new_hypotheses"), w + 1, errs)
+    for i, o in enumerate(an.get("oracles") or []):
+        if o.get("id") not in items:
+            errs.append(f"oracles[{i}]: unknown hypothesis {o.get('id')}")
+        else:
+            check_oracle(o, o["id"], errs)
+    allres = all_results(a.epic)
+
+    def confirmations(hid):
+        return [r for r in allres.values() if r.get("confirms") and r["hypothesis"] == hid]
+    for i, u in enumerate(an.get("updates") or []):
+        if u.get("id") not in items:
+            continue
+        confs = confirmations(u["id"])
+        failed = [f"w{r['wave']}/{r['exp']}" for r in confs if r.get("outcome") != "supports"]
+        if u.get("status") == "supported" and failed:
+            errs.append(f"updates[{i}]: {u['id']} failed held-out confirmation "
+                        f"({', '.join(failed)}); it cannot be supported. Mark it "
+                        "inconclusive or refuted")
+        if u.get("status") == "supported" and u.get("confidence") == "high" and not any(
+                r.get("outcome") == "supports" and f"w{r['wave']}/{r['exp']}" in (u.get("by") or [])
+                for r in confs):
+            errs.append(f"updates[{i}]: high confidence needs a passing held-out "
+                        f"confirmation of {u['id']} in `by`")
     tested = {x["hypothesis"] for x in wv["experiments"]}
     told = {u.get("id") for u in an.get("updates") or []}
     if tested - told:
@@ -495,6 +625,14 @@ def cmd_close_wave(a):
             errs.append(f"answered needs answer.criteria: one {{met: true, evidence: "
                         f"[w<n>/<exp>]}} per success criterion "
                         f"({len(s['success_criteria'])}), in order")
+        for j, c in enumerate(crit):
+            ev = [allres.get(ref) for ref in c.get("evidence") or []]
+            if any(r is None for r in ev):
+                errs.append(f"answer.criteria[{j}]: evidence must be recorded results")
+            elif not any(r.get("confirms") and r.get("outcome") == "supports" for r in ev):
+                errs.append(f"answer.criteria[{j}]: needs a passing held-out "
+                            "confirmation among its evidence. Run a `confirms` "
+                            "experiment on new inputs first")
     if v == "continue" and not an.get("next_directions"):
         errs.append("continue needs next_directions: the most promising directions "
                     "and why (value, uncertainty, cost)")
@@ -506,6 +644,14 @@ def cmd_close_wave(a):
         print(f"wave {w} analysis is valid ({an['verdict']}); dry run, nothing recorded")
         release_wave(a.epic, w, True)
         return
+    for o in an.get("oracles") or []:
+        h = items[o["id"]]
+        h["oracle"] = {k: o[k] for k in ("ceiling", "basis", "verdict")}
+        if o["verdict"] == "prune" and h["status"] in ("open", "inconclusive"):
+            h["history"].append({"wave": w, "from": h["status"], "to": "dropped",
+                                 "confidence": "-", "by": [],
+                                 "why": f"oracle: ceiling {o['ceiling']} ({o['basis']})"})
+            h["status"] = "dropped"
     for u in an.get("updates") or []:
         h = items[u["id"]]
         h["history"].append({"wave": w, "from": h["status"], "to": u["status"],
@@ -516,7 +662,10 @@ def cmd_close_wave(a):
     write_json(wd / "analysis.json", an)
     save_h(a.epic, items)
     left = release_wave(a.epic, w, a.dry_run)
-    still_open = [h for h in items.values() if h["status"] in ("open", "inconclusive")]
+    confirmed = {r["hypothesis"] for r in all_results(a.epic).values()
+                 if r.get("confirms") and r.get("outcome") == "supports"}
+    still_open = [h for h in items.values() if h["status"] in ("open", "inconclusive")
+                  or (h["status"] == "supported" and h["id"] not in confirmed)]
     if v == "continue" and w >= s["budget"]["max_waves"]:
         phase, nxt = "budget_spent", (f"the {w}-wave budget is spent: show the user "
                                      "where things stand and ask: stop and write the "
@@ -544,6 +693,9 @@ def cmd_hypotheses(a):
     for h in items.values():
         print(f"{h['id']:<5} {h['status']:<12} {h.get('confidence') or '-':<7} "
               f"{h['statement']}")
+        if h.get("oracle"):
+            o = h["oracle"]
+            print(f"      oracle: {o['verdict']}, ceiling {o['ceiling']} ({o['basis']})")
         for st in h["history"]:
             print(f"      wave {st['wave']}: {st['from']} -> {st['to']} "
                   f"({st['confidence']}) by {', '.join(st['by']) or '-'}")

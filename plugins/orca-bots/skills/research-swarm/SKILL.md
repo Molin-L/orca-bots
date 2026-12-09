@@ -60,7 +60,10 @@ multiline text to files; never use heredocs.
     "success_criteria": ["the cause is named and reproduced on demand",
                          "the size of each contributing factor is measured"],
     "hypotheses": [{"id": "H1", "statement": "connection pool exhaustion",
-                    "why": "pool size 10; traces show waits > 50 ms"}],
+                    "why": "pool size 10; traces show waits > 50 ms",
+                    "oracle": {"ceiling": "pool waits are at most 60% of p99",
+                               "basis": "last week's traces, dashboard search-latency",
+                               "verdict": "pursue"}}],
     "budget": {"max_waves": 4, "max_parallel": 4}}
    ```
 
@@ -69,6 +72,10 @@ multiline text to files; never use heredocs.
    - Success criteria are checkable: you must be able to point at evidence
      that meets each one.
    - Start with several competing hypotheses, not one favourite.
+   - Give each an **oracle** when existing data allows: its `ceiling` (the
+     most it could explain or gain if fully true, as a number), the `basis`
+     it comes from, and `pursue` or `prune`. A hypothesis whose ceiling
+     cannot matter for `informs` is pruned before it costs anything.
 4. Show the user the scope, ELI5, and ask with options: **Approve scope
    (Recommended)**, **Change it** (notes under "Other"), **Cancel**. On
    approve, run `RSWARM scope-approve --epic <slug>`.
@@ -106,6 +113,27 @@ directions, then one experiment per question. Write it to a file:
   may write and run code there. Nothing is ever merged: what it built is
   kept as a patch with the wave's evidence.
 
+Three gates keep the search honest. `wave`, `result` and `close-wave`
+enforce them:
+
+- **Oracle before spending.** An `experiment` (the costly kind) may only
+  go after a hypothesis with an oracle that says `pursue`. Without one,
+  spend an `explore` on estimating the ceiling first, and record it under
+  `oracles` in the analysis. `prune` drops the hypothesis.
+- **Quotes are checked.** Evidence written as `path:line "quote"` must
+  match the file: the file exists in the research worktree (or the
+  worker's own), and holds the quote within two lines of the line cited.
+  A result with a wrong quote is refused. Artefacts must exist.
+- **Held-out confirmation.** A result that supports a hypothesis is a
+  lead, not a finding, until a **fresh worker confirms it on inputs the
+  first result never used**: another dataset, other queries, another
+  machine or commit. Design it as an experiment with `"confirms":
+  ["w1/pool-sweep"]` and `"holdout": "how its inputs differ"`; it may
+  target a hypothesis that is already `supported`. Only a passing
+  confirmation allows `high` confidence, and `answered` needs one among
+  each criterion's evidence. A failed confirmation means the hypothesis
+  cannot stay `supported`.
+
 **Run it.**
 
 1. `RSWARM wave --epic <slug> --file <file>` validates the design and
@@ -128,10 +156,14 @@ directions, then one experiment per question. Write it to a file:
     "next_directions": [{"hypotheses": ["H1", "H3"], "why": "value, uncertainty, cost"}]}
    ```
 
+   Add `"oracles": [{"id", "ceiling", "basis", "verdict"}]` for hypotheses
+   whose ceiling you estimated this wave.
+
    `verdict` is one of:
    - `continue`: give `next_directions`.
    - `answered`: give `answer.statement`, and `answer.criteria` with one
-     `{met: true, evidence: ["w<n>/<id>"]}` per success criterion.
+     `{met: true, evidence: ["w<n>/<id>"]}` per success criterion. Each
+     criterion's evidence includes a passing held-out confirmation.
    - `dead_end` or `scope_change`: give `for_user`, the plain message and
      the options you will put to the user.
 

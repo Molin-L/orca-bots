@@ -19,6 +19,14 @@ Score each open hypothesis, roughly, on three things:
 The most promising are high value × high uncertainty ÷ low cost. Write
 that reasoning into each direction's `why`.
 
+**Value comes from the oracle.** Before spending a costly experiment on a
+hypothesis, estimate its best case from data that already exists: traces,
+logs, profiles, git history, an earlier result. "Even if the pool were
+the whole story, pool waits are at most 60% of p99" is an oracle. If the
+ceiling cannot matter for the decision in `informs`, prune it now:
+cheaply ruling out a direction is how a search stays fast. An `explore`
+is the usual way to get an oracle.
+
 - **Early waves: go wide.** Test several competing hypotheses at once
   with cheap experiments, mostly `explore`. You are mapping the ground,
   and the cheap kill of a wrong hypothesis is the best result you can
@@ -53,6 +61,24 @@ that reasoning into each direction's `why`.
 - **Check the plumbing first.** If the setup itself is in doubt (the load
   test, the benchmark harness), its first experiment is a sanity check
   against a known result.
+
+## Confirm on held-out inputs
+
+A result found on one set of inputs may only be true of those inputs: the
+one dataset, the one machine, the one query mix that happened to show it.
+So every result that supports a hypothesis is re-tested before it counts:
+
+- by a **fresh worker**: each experiment is its own session, so this
+  comes free
+- on **held-out inputs** the first result never used, named in
+  `holdout`. The same inputs again only checks the measurement is stable.
+  That is a re-run, not a confirmation.
+- against the **same prediction**, unchanged
+
+Plan confirmations as soon as something looks supported: they are cheap
+next to building on a fluke. A failed confirmation is a real finding: the
+effect depends on something the first inputs had. That becomes a new
+hypothesis.
 
 ## Analyse
 
