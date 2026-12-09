@@ -7,6 +7,7 @@ Agent skills for Claude Code, Codex, and any agent that reads the
 
 | Skill | What it does |
 | --- | --- |
+| `research-swarm` | Wave-based research on [Orca](https://orca.dev), run like a heuristic search. You agree a question, success criteria and a budget with the lead (your session). Each wave, the lead picks the most promising hypotheses, designs experiments with predictions written before they run, and launches workers in parallel: explorers read the code, history, docs and web; experimenters run code in throwaway worktrees. The lead analyses each wave and picks the next, until the question is answered or the budget is spent. Ends with a report in `docs/research/` that `plan-swarm` can start an ADR from. Config: `~/.config/molin-orca-plugins/research-swarm.json`. |
 | `plan-swarm` | ADR-first planning on [Orca](https://orca.dev). You state a need (and optionally how you intend to build it); the coordinator drafts an ADR in `docs/adr/` and settles it with you. Explorer sessions then check it against the real codebase, and a challenger on a different model lists what an implementor would still have to decide, plus simpler ways to build it. Rounds repeat until nothing new turns up. Ends with an accepted ADR, implementation advice, and a validated plan handed to `imple-swarm`. Config: `~/.config/molin-orca-plugins/plan-swarm.json` (explorers Claude Opus medium, challenger agy Gemini 4 Neon high). |
 | `imple-swarm` | Implementation swarm on [Orca](https://orca.dev). You act as coordinator: a planner builds a consensus plan, which you approve through an Orca gate; one implementor per feature builds it in its own worktree; reviewers check it in at most 3 rounds; the run ends with a trust report. Needs Orca's `orchestration` + `orca-cli` skills (`orca skills install --skill orchestration --skill orca-cli`). Per-role harness, model, effort and mode are set in `~/.config/molin-orca-plugins/imple-swarm.json`. Defaults: coordinator and planner on Claude Opus (high), implementor on Claude Opus (medium), reviewer on agy Gemini 4 Neon (high), all as Orca chats (`"surface": "terminal"` runs a role's CLI in yolo mode instead). Sessions, worktrees and dev containers are cleaned up after each merged phase. |
 
@@ -30,7 +31,7 @@ able to clone it.
 /plugin install orca-bots
 ```
 
-Then, from an Orca chat: `/orca-bots:plan-swarm <need>` to plan, and `/orca-bots:imple-swarm <epic>` to build (or hand it the plan that plan-swarm produced).
+Then, from an Orca chat: `/orca-bots:research-swarm <question>` to research, `/orca-bots:plan-swarm <need>` to plan (from scratch or from a research report), and `/orca-bots:imple-swarm <epic>` to build (or hand it the plan that plan-swarm produced).
 
 ## Layout
 

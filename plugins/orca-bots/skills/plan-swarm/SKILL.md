@@ -37,7 +37,16 @@ validator. Write multiline text to files; never use heredocs.
 
 1. The user gives their **need**, and optionally an **implementation
    intention**. If either is unclear, ask before writing anything.
-2. **Decide delivery first**, following
+2. **Research first?** Run `PSWARM researches`. It lists the accepted
+   research-swarm reports for this repo. If the user names one, or their
+   need follows from one, start from it:
+   `PSWARM init --epic <slug> --title "<title>" --from-research-swarm <research-slug>`.
+   It continues on the research branch and worktree, with its delivery
+   decision, so skip the delivery questions below. Then `adr-new` as usual,
+   and draft the ADR from the report: its answer and findings are facts
+   with evidence (cite the report), its implications are your options, and
+   its open questions become open questions or explorer areas.
+3. Otherwise, **decide delivery first**, following
    `../imple-swarm/references/delivery.md`:
    - run `PSWARM delivery-scan`
    - propose a target branch (often a release train, not `main`) and a
@@ -53,18 +62,18 @@ validator. Write multiline text to files; never use heredocs.
 
    This creates `docs/adr/NNNN-<slug>.md` from the template, or uses the
    repo's existing ADR folder if it has one.
-3. **Write the draft yourself.** Read only enough of the code to draft
+4. **Write the draft yourself.** Read only enough of the code to draft
    sensibly; deep checking is the explorers' job.
    - Put the need and the intention in the user's own words.
    - Mark every statement nobody has checked as *(unverified)*.
    - List the options you see, fill in Decision as far as the user's
      intent allows, and put every unsettled choice under **Open
      questions**.
-4. **Clarify.** Ask the open questions, a few at a time, most
+5. **Clarify.** Ask the open questions, a few at a time, most
    consequential first. Give each one its options and your recommendation.
    Record each answer word for word in the Decision log and update the
    draft. Repeat until the user is happy with the draft.
-5. Ask the user to **approve the draft**, with options: **Approve draft
+6. Ask the user to **approve the draft**, with options: **Approve draft
    (Recommended)**, **Keep clarifying**, **Cancel**. When they approve, run
    `PSWARM approve-draft --epic <slug>`. From this point, explorers may
    start.

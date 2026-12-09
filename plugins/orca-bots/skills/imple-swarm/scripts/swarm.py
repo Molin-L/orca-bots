@@ -47,7 +47,8 @@ from pathlib import Path
 SKILL_DIR = Path(__file__).resolve().parent.parent
 ROLE_DIR = SKILL_DIR / "references" / "roles"
 ROLES = ("planner", "implementor", "reviewer")          # launched by swarm.py
-CONFIG_ROLES = ("coordinator",) + ROLES                 # coordinator: `start`
+SELF_ROLE = "coordinator"                               # the session the user talks to
+CONFIG_ROLES = (SELF_ROLE,) + ROLES                     # SELF_ROLE: `start`
 HARNESSES = {"claude": "claude", "codex": "codex", "agy": "agy", "pi": "pi"}
 ORCA_AGENT = {"claude": "claude", "codex": "codex", "agy": "antigravity",
               "pi": "pi"}
@@ -346,12 +347,13 @@ def extract_id(res, kind, dry, placeholder):
 
 
 def cmd_start(a):
-    """Open a coordinator session in Orca with the configured harness."""
+    """Open the user's session (coordinator or lead) in Orca with the
+    configured harness."""
     req = a.request
     if req.startswith("@"):
         req = Path(req[1:]).read_text()
-    s = role_settings(load_config(), "coordinator")
-    prompt = (f"Use the {PROFILE} skill: you are the coordinator. "
+    s = role_settings(load_config(), SELF_ROLE)
+    prompt = (f"Use the {PROFILE} skill: you are the {SELF_ROLE}. "
               f"Request:\n\n{req.strip()}")
     if s.get("surface", "chat") == "chat":
         argv = launch_desc(s)
@@ -360,8 +362,8 @@ def cmd_start(a):
     else:
         argv = shlex.join(harness_argv(s, prompt))
         res = orca(["terminal", "create", "--worktree", a.worktree, "--title",
-                    "imple-swarm: coordinator", "--command", argv, "--focus"], a.dry_run)
-    print(json.dumps({"coordinator": s, "launch": argv, "dry_run": a.dry_run,
+                    f"{PROFILE}: {SELF_ROLE}", "--command", argv, "--focus"], a.dry_run)
+    print(json.dumps({SELF_ROLE: s, "launch": argv, "dry_run": a.dry_run,
                       "receipt": res}, indent=2))
 
 
@@ -639,13 +641,15 @@ def cmd_plans(a):
         print("no finished plan-swarm plans" + ("" if a.all else f" for {ws}"))
 
 
-def use_profile(name, launch_roles, default_config, role_dir, script):
-    """Run this launcher for another swarm (plan-swarm): its own config file,
-    state root, roles and briefs; same Orca launch, trust and cleanup code."""
+def use_profile(name, launch_roles, default_config, role_dir, script,
+                self_role="coordinator"):
+    """Run this launcher for another swarm (plan-swarm, research-swarm): its
+    own config file, state root, roles and briefs; same Orca launch, trust
+    and cleanup code. self_role names the session the user talks to."""
     global PROFILE, ROLES, CONFIG_ROLES, DEFAULT_CONFIG, ROLE_DIR, SCRIPT
-    global CONFIG_FILE, STATE_ROOT
-    PROFILE, ROLES = name, tuple(launch_roles)
-    CONFIG_ROLES = ("coordinator",) + ROLES
+    global CONFIG_FILE, STATE_ROOT, SELF_ROLE
+    PROFILE, ROLES, SELF_ROLE = name, tuple(launch_roles), self_role
+    CONFIG_ROLES = (SELF_ROLE,) + ROLES
     DEFAULT_CONFIG, ROLE_DIR, SCRIPT = default_config, Path(role_dir), Path(script)
     CONFIG_FILE = CONFIG_DIR / f"{name}.json"
     STATE_ROOT = Path(os.environ.get(

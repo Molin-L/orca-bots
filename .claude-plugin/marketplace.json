@@ -9,19 +9,21 @@
   "plugins": [
     {
       "name": "orca-bots",
-      "description": "Orca bots agent plugin: plan-swarm (ADR-first planning: draft, clarify, explore until converged) and imple-swarm (coordinator + planner / implementor / reviewer implementation swarm), both on Orca's orchestration.",
+      "description": "Orca bots agent plugin: research-swarm (wave-based research: explorers and experimenters, run like a heuristic search), plan-swarm (ADR-first planning: draft, clarify, explore until converged) and imple-swarm (coordinator + planner / implementor / reviewer implementation swarm), all on Orca's orchestration.",
       "author": {
         "name": "Molin. L"
       },
       "source": "./plugins/orca-bots",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "category": "workflow",
       "tags": [
         "adr",
         "agent",
+        "experiments",
         "orca",
         "orchestration",
         "planning",
+        "research",
         "skills",
         "swarm"
       ],

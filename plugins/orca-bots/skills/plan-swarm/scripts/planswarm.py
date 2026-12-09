@@ -16,6 +16,10 @@ session cleanup), so the imple-swarm skill must be installed next to this one.
                                   release trains, written conventions)
   init --epic SLUG --target B --deliver M
                                   epic branch + worktree off the target, Orca Run
+  init --epic SLUG --from-research-swarm R
+                                  continue on research R's branch, worktree and
+                                  delivery; its report seeds the ADR
+  researches                      accepted research-swarm reports for this repo
   adr-new --epic SLUG --title T   create docs/adr/NNNN-<slug>.md from the template
   approve-draft --epic SLUG       the user approved the draft; exploring may start
   explore --epic SLUG             launch one explorer per area of the next round
@@ -117,6 +121,55 @@ def adr_status(text):
 
 # ---------------------------------------------------------------- setup
 
+RESEARCH_STATE = Path(os.environ.get(
+    "RESEARCH_SWARM_STATE_DIR",
+    Path.home() / ".local" / "state" / "molin-orca-plugins" / "research-swarm"))
+
+
+def cmd_researches(a):
+    """Accepted research-swarm reports for this repo."""
+    repo = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    rows = 0
+    for p in sorted(RESEARCH_STATE.glob("*/epic.json")) if RESEARCH_STATE.exists() else []:
+        r = read_json(p)
+        if r.get("phase") != "accepted" or (not a.all and r.get("repo") != repo):
+            continue
+        rows += 1
+        print(f"{r['epic']:<24} {r.get('title', ''):<40} report {r.get('report')} · "
+              f"branch {r.get('branch')} -> {(r.get('delivery') or {}).get('target', '?')}")
+    if not rows:
+        print("no accepted research-swarm reports" + ("" if a.all else " for this repo"))
+
+
+def cmd_init(a):
+    if not a.from_research_swarm:
+        return sw.cmd_init(a)
+    d = sw.state_dir(a.epic, must_exist=False)
+    if (d / "epic.json").exists():
+        print(f"exists: {d}")
+        return
+    r = read_json(RESEARCH_STATE / a.from_research_swarm / "epic.json")
+    if r.get("phase") != "accepted":
+        die(f"research {a.from_research_swarm} is {r.get('phase')}; its report must "
+            "be accepted first")
+    dl, ws = r["delivery"], r["workspace"]
+    if not a.dry_run and git("symbolic-ref", "--short", "-q", "HEAD", cwd=ws) != dl["epic_branch"]:
+        die(f"research worktree {ws} is not on {dl['epic_branch']}")
+    res = sw.orca(["orchestration", "run-create", "--objective",
+                   f"plan-swarm {a.epic}: {a.title or r.get('title') or a.epic}"], a.dry_run)
+    write_json(d / "epic.json", {
+        "epic": a.epic, "title": a.title or r.get("title") or a.epic, "created": now(),
+        "workspace": ws, "repo": r.get("repo"), "branch": dl["epic_branch"],
+        "base_commit": git("rev-parse", "HEAD", cwd=ws) or dl.get("base_commit"),
+        "delivery": dl, "research": r.get("report"),
+        "research_source": f"research-swarm:{a.from_research_swarm}",
+        "run": sw.extract_id(res, "run", a.dry_run, "<run-id>"),
+        "config": sw.load_config()})
+    (d / "briefs").mkdir(parents=True, exist_ok=True)
+    print(d)
+    print(f"continuing on research branch {dl['epic_branch']} in {ws}; delivers to "
+          f"{dl['target']} by {dl['method']}. Research report: {r.get('report')}")
+
 def cmd_doctor(a):
     print(f"ok   imple-swarm launcher {Path(sw.__file__).resolve()}")
     sw.cmd_doctor(a)
@@ -181,6 +234,10 @@ def explorer_assignment(epic, r, area):
     return (f"Round **{r}**, area `{area['id']}`: {area['title']}\n\n"
             f"Workspace: `{e['workspace']}` (branch `{e['branch']}`)\n\n"
             f"ADR under review: `{adr_path(epic)}`\n\n"
+            + (f"Research report behind it: `{e['research']}`. Its findings were "
+               "established with evidence; rely on them, and re-check one only if "
+               "the code you read contradicts it.\n\n" if e.get("research") else "")
+            + 
             f"Your area:\n\n```json\n{json.dumps(area, indent=2)}\n```\n\n"
             "Findings from earlier rounds (already folded into the ADR; do not "
             "report them again unless they turned out wrong):\n"
@@ -503,9 +560,12 @@ def main():
     c = cmd("delivery-scan", sw.cmd_delivery_scan, epic=False)
     c.add_argument("--json", action="store_true")
     c.add_argument("--no-fetch", action="store_true")
-    c = cmd("init", sw.cmd_init, dry=True)
+    c = cmd("init", cmd_init, dry=True)
     c.add_argument("--title")
+    c.add_argument("--from-research-swarm", metavar="SLUG",
+                   help="continue from an accepted research-swarm report")
     sw.add_delivery_args(c)
+    cmd("researches", cmd_researches, epic=False).add_argument("--all", action="store_true")
     cmd("adr-new", cmd_adr_new).add_argument("--title", required=True)
     cmd("approve-draft", cmd_approve_draft)
     cmd("explore", cmd_explore, dry=True).add_argument(
