@@ -23,8 +23,10 @@ drives this; roles call `gap` and `review`. Subcommands:
   designs --epic [--pending]    agent-added designs the reviewers found
   design --epic --feature --id  record the user's keep | change | remove answer
   feature-status ...            set blocked / abandoned / accepted by hand
-  merge --epic --phase P        merge passed features, unblock the next phase,
+  merge --epic --phase P        merge passed features, run the project check on
+                                the combined epic branch, unblock the next phase,
                                 then clean up the merged features
+  health --epic SLUG            target drift and overlap with other active swarms
   deliver --epic SLUG           deliver the epic branch as decided at init
                                 (open the PR/MR, merge into the target, or leave it)
   cleanup --epic [--feature F]  release sessions, remove worktrees + dev envs
@@ -1381,17 +1383,106 @@ def cmd_merge(a):
     if unsettled and not a.accept_unmerged:
         die(f"phase {a.phase} not complete: {', '.join(unsettled)}. Settle them, or "
             "pass --accept-unmerged once the user decided to go on without them.")
+    record_adr(a.epic, ph, a.dry_run)
+    integration_check(a, epic, plan, ph)
+    in_phase = [f["id"] for f in ph["features"]  # includes merges of an earlier attempt
+                if load_feature(a.epic, f["id"]).get("state") == "merged"] or merged
     orca(["orchestration", "task-update", "--id", tasks["merge"][a.phase],
           "--status", "completed", "--result",
-          f"merged {', '.join(merged) or 'none'}"
+          f"merged {', '.join(in_phase) or 'none'}"
           + (f"; left out {', '.join(unsettled)}" if unsettled else ""),
           "--run", epic["run"]], a.dry_run)
     print(f"phase {a.phase} done; the next phase's implement tasks are ready")
-    record_adr(a.epic, ph, a.dry_run)
     if not a.keep_worktrees:
         for f in ph["features"]:
             if load_feature(a.epic, f["id"]).get("state") == "merged":
                 cleanup_feature(a.epic, f["id"], a.dry_run)
+
+
+def integration_check(a, epic, plan, ph):
+    """Features pass review one by one; only the combined branch shows whether
+    they work together. The next phase does not start on a broken base."""
+    cmd = plan.get("check_command")
+    d = state_dir(a.epic)
+    if not cmd:
+        print("integration check: the plan names no check_command; nothing run")
+        return
+    if a.skip_check:
+        print(f"integration check of phase {ph['id']}: SKIPPED (--skip-check)")
+        rec = {"phase": ph["id"], "command": cmd, "result": "skipped", "at": now()}
+    else:
+        print(f"+ {cmd}   (integration check on {epic['branch']})", file=sys.stderr)
+        if a.dry_run:
+            return
+        r = subprocess.run(cmd, shell=True, cwd=epic["workspace"],
+                           capture_output=True, text=True)
+        tail = "\n".join((r.stdout + r.stderr).strip().splitlines()[-30:])
+        rec = {"phase": ph["id"], "command": cmd, "at": now(),
+               "head": git("rev-parse", "HEAD", cwd=epic["workspace"]),
+               "result": "pass" if r.returncode == 0 else "fail", "tail": tail}
+    with open(d / "integration.jsonl", "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    if rec["result"] == "fail":
+        die(f"integration check FAILED on the combined epic branch after phase "
+            f"{ph['id']} (`{cmd}`, exit {r.returncode}). Each feature passed alone; "
+            f"together they do not. The phase stays open and the next phase waits.\n"
+            f"{tail}\nFind which features collide, then ask the user: add a fix "
+            "feature (relaunch the planner), or go on with --skip-check.", code=1)
+    if rec["result"] == "pass":
+        print(f"integration check of phase {ph['id']}: pass (`{cmd}`)")
+
+
+def cmd_health(a):
+    """What could hurt the epic from outside: the target moving on, and other
+    active swarms touching the same files."""
+    d = state_dir(a.epic)
+    epic = read_json(d / "epic.json")
+    ws, eb = epic["workspace"], epic["branch"]
+    dl = epic.get("delivery") or {}
+    remote, target = dl.get("remote"), dl.get("target")
+    if remote and not a.no_fetch:
+        git("fetch", "--quiet", remote, cwd=ws)
+    ours = set()
+    tref = (f"{remote}/{target}" if remote and git("rev-parse", "-q", "--verify",
+            f"refs/remotes/{remote}/{target}", cwd=ws) else target) if target else None
+    if tref:
+        mb = git("merge-base", eb, tref, cwd=ws)
+        ours = set(git("diff", "--name-only", f"{mb}..{eb}", cwd=ws).splitlines())
+        behind = int(git("rev-list", "--count", f"{eb}..{tref}", cwd=ws) or 0)
+        theirs = set(git("diff", "--name-only", f"{mb}..{tref}", cwd=ws).splitlines())
+        both = sorted(ours & theirs)
+        print(f"target {tref}: {behind} commit(s) the epic branch does not have"
+              + (f"; {len(both)} file(s) changed on both sides" if both else ""))
+        for f in both[:20]:
+            print(f"  both: {f}")
+        if both:
+            print("  -> the delivery will likely conflict here; tell the user early")
+    else:
+        print("target: none recorded (epic created before delivery decisions)")
+    repo = epic.get("repo")
+    for root, kind in ((STATE_ROOT, "imple-swarm"), (PLAN_SWARM_STATE, "plan-swarm")):
+        for ej in sorted(root.glob("*/epic.json")) if root.exists() else []:
+            o = read_json(ej)
+            if o.get("epic") == a.epic or (repo and o.get("repo") != repo):
+                continue
+            if (o.get("delivery") or {}).get("done") or not o.get("branch"):
+                continue
+            ob = o["branch"]
+            if not git("rev-parse", "-q", "--verify", f"refs/heads/{ob}", cwd=ws):
+                continue
+            omb = git("merge-base", ob, tref or eb, cwd=ws)
+            touched = set(git("diff", "--name-only", f"{omb}..{ob}", cwd=ws).splitlines())
+            both = sorted(ours & touched)
+            print(f"{kind} `{o.get('epic')}` on {ob}"
+                  + (f" -> {(o.get('delivery') or {}).get('target')}" if o.get("delivery") else "")
+                  + f": {len(both)} file(s) in common with this epic")
+            for f in both[:20]:
+                print(f"  both: {f}")
+    runs = load_jsonl(d / "integration.jsonl")
+    if runs:
+        last = runs[-1]
+        print(f"last integration check: phase {last['phase']} {last['result']} "
+              f"({last['at'][:16]})")
 
 
 # ---------------------------------------------------------------- ADR record
@@ -1796,6 +1887,13 @@ def cmd_report(a):
                  "|---|---|---|---|---|---|---|---|", *know, ""] if know else
                 ["## What you should know", "", "The reviewers found no behaviour beyond "
                  "the plan.", ""])
+    integ = ["## Integration checks", "",
+             "The project check run on the combined epic branch after each phase merge.",
+             "", "| Phase | Command | Result | When |", "|---|---|---|---|"] + [
+        f"| {r['phase']} | `{cell(r['command'])}` | {r['result']} | {r['at'][:16]} |"
+        for r in load_jsonl(d / "integration.jsonl")] + [""]
+    if len(integ) == 6:
+        integ = []
     lines = [f"# Swarm report: {epic['title']}", "",
              f"Epic `{a.epic}` · branch `{epic['branch']}` at "
              f"`{git('rev-parse', '--short', 'HEAD', cwd=ws) or '?'}` · {now()}", "",
@@ -1808,7 +1906,7 @@ def cmd_report(a):
              "**Trust**: *high* = passed the first review, no gaps, and the reviewer ran "
              "on a different harness or model than the implementor; *medium* = passed, "
              "but after rework, with gaps, or with a same-model reviewer; *low* = did not "
-             "pass review; *-* = not reviewed yet.", "", *know_sec,
+             "pass review; *-* = not reviewed yet.", "", *integ, *know_sec,
              "## Per feature", "", *details]
     out = d / "report.md"
     out.write_text("\n".join(lines))
@@ -1885,6 +1983,9 @@ def main():
     c.add_argument("--accept-unmerged", action="store_true")
     c.add_argument("--keep-worktrees", action="store_true",
                    help="skip cleanup of the merged features")
+    c.add_argument("--skip-check", action="store_true",
+                   help="go on although the integration check fails (the user's call)")
+    cmd("health", cmd_health).add_argument("--no-fetch", action="store_true")
     c = cmd("designs", cmd_designs)
     c.add_argument("--pending", action="store_true")
     c = cmd("design", cmd_design, feature=True)

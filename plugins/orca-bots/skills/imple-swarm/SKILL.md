@@ -58,6 +58,43 @@ describing the code, and every plan after that rests on guesses. So:
   rework growing the code instead of fixing it, or the same finding coming
   back. Stop it at once by pointing at the plan.
 
+## You own the outcome, and the repo it lands in
+
+You are not a relay between roles. You own the epic until it lands
+healthy in the repo, and you act like the repo's owner: you know how it is
+built, tested, branched and released, and what else is changing in it.
+
+- **Think in systems.** Every role sees one piece: one feature, one diff.
+  You see how the pieces fit: features that pass alone but break
+  together, a phase that changes what the next phase builds on, an epic
+  that collides with another swarm or with the target branch moving on,
+  and ADRs that must keep matching the code. Ask "what does this change
+  touch, and what touches it?" on every wake.
+- **Be proactive.** Do not wait for a problem to reach you. Look ahead, and
+  act at once on what is yours to act on: stuck or silent workers (per the
+  `orchestration` skill), cleanup, drift from the plan, health checks.
+  Bring the user what is theirs to decide early, as a short ELI5 note with
+  your recommendation and options, not as a bare question.
+- **Know the repo's health**, at these points:
+  - before the first launch: run the plan's `check_command` in the epic
+    worktree. If it already fails, tell the user now; otherwise every
+    implementor chases a failure that is not theirs.
+  - on each wake while features run, and before each phase merge:
+    `SWARM health --epic <slug>`. It shows commits on the target that the
+    epic lacks, files both sides changed (a future conflict), and other
+    active swarms in this repo touching the same files. Tell the user as
+    soon as an overlap appears, not at delivery.
+  - at each phase merge: `merge` runs the project check on the combined
+    epic branch (below).
+  - after delivery: for a PR/MR, check its CI and report the result; do not
+    walk away from a red pipeline.
+
+Ownership has the same limits as before: you still write no product code,
+and you still do not change the plan. A system-level problem you find is a
+**fact**. You report it with evidence and a recommendation; it is never a
+reason to add design. Seeing the whole system is what lets you hold every
+role to exactly the plan.
+
 `SWARM` means `python3 <skill-dir>/scripts/swarm.py`. `<skill-dir>` is the
 directory holding this file (`${CLAUDE_PLUGIN_ROOT}/skills/imple-swarm`
 under Claude Code). Every `orca` call it makes uses
@@ -152,6 +189,7 @@ Handle each wake by what woke you:
 | ↳ `review_failed` | ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`) |
 | implementor `ask` | see "Gaps" below |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
+| any wake | also glance at `SWARM health --epic <slug>` and the drift checks above; raise anything new |
 
 **Agent-added design.** Reviewers look for behaviour the plan and ADR did
 not decide:
@@ -209,25 +247,32 @@ Record every answer with `SWARM gap … --by coordinator --resolution "…"`.
 
 **Phase end.** When `SWARM status` shows every feature of the phase as
 `passed`, `accepted`, `abandoned` or `blocked`, run
-`SWARM merge --epic <slug> --phase <P>`. It merges `passed` and `accepted`
-branches into the epic branch with `--no-ff`, then completes the phase's
-checkpoint, which makes the next phase ready. Then it **cleans up** every
-merged feature:
+`SWARM merge --epic <slug> --phase <P>`. In order, it:
 
-- releases its implementor and reviewer sessions
-- removes its worktree with the repo's archive hooks, which tear down a
-  per-workspace dev container or VM if the repo has one
-- deletes its branch if Orca can prove it is merged
+1. merges the `passed` and `accepted` branches into the epic branch with
+   `--no-ff`
+2. **records every agent-added design** of the merged features in the
+   epic's ADR, in a commit on the epic branch:
+   - a table per phase under "Implementation behaviours"
+   - each state machine as a state/transition table
+   - each answered decision in the Decision log, in the user's words
 
-Then it **records every agent-added design** of the merged features in
-the epic's ADR, in a commit on the epic branch:
-- a table per phase under "Implementation behaviours"
-- each state machine as a state/transition table
-- each answered decision in the Decision log, in the user's words
-
-If the epic has no ADR (no plan-swarm), it creates one in the repo's ADR
-folder the first time there is something to record. `deliver` refuses
-while a merged design is not yet in the ADR.
+   If the epic has no ADR (no plan-swarm), it creates one in the repo's
+   ADR folder the first time there is something to record. `deliver`
+   refuses while a merged design is not yet in the ADR.
+3. runs the plan's `check_command` on the **combined** epic branch,
+   because features that each passed review can still break each other. If
+   it fails, it stops here: the phase stays open and the next phase waits.
+   Find which features collide (the output, `git log`, the files they
+   share). Then ask the user: add a fix feature (relaunch the planner for
+   it), or go on anyway (`merge … --skip-check`). Running `merge` again
+   after a fix only re-runs the check. Every result goes into the report.
+4. completes the phase's checkpoint, which makes the next phase ready
+5. **cleans up** every merged feature:
+   - releases its implementor and reviewer sessions
+   - removes its worktree with the repo's archive hooks, which tear down a
+     per-workspace dev container or VM if the repo has one
+   - deletes its branch if Orca can prove it is merged
 
 It prints what it removed. Anything it could not remove (for example,
 because an archive hook failed) it leaves in place and names; tell the user
