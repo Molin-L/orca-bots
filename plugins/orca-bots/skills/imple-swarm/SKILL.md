@@ -339,7 +339,7 @@ The planner's session is released when the plan is approved.
 - **Ask with options, not typed keywords.** Every question to the user,
   including approvals, uses your harness's structured question tool
   (`AskUserQuestion` in Claude Code; in pi, `question` for one question
-  and `questionnaire` for several, from pi's example extensions), so the user picks instead of typing.
+  and `questionnaire` for several, from orca-bots' `pi-extensions/`; `doctor` checks them), so the user picks instead of typing.
   Put your recommendation first, marked "(Recommended)"; the user can
   always answer in their own words with "Other". Only when your harness has
   no such tool, ask with a short numbered list the user can answer by

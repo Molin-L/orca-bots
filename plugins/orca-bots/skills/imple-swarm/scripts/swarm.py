@@ -61,6 +61,11 @@ SKILL_HOMES = {
     "pi": Path.home() / ".agents" / "skills",
 }
 REQUIRED_ORCA_SKILLS = ("orchestration", "orca-cli")
+# pi extensions every pi role needs (structured questions to the user), and
+# where pi auto-loads global extensions. Sources: plugins/orca-bots/pi-extensions.
+REQUIRED_PI_EXTENSIONS = ("question", "questionnaire")
+PI_EXTENSIONS_HOME = Path.home() / ".pi" / "agent" / "extensions"
+REPO_PI_EXTENSIONS = Path(__file__).resolve().parents[3] / "pi-extensions"
 VERDICTS = ("pass", "changes_requested", "fail")
 # Agent-added design: behaviour the plan/ADR did not decide. `decision` blocks
 # its feature until the user answers; `supplement` is reported. Both are
@@ -290,6 +295,17 @@ def cmd_doctor(a):
             p = SKILL_HOMES[h] / sk / "SKILL.md"
             line(p.exists(), f"{h}: Orca skill `{sk}` ({p.parent})",
                  f"orca skills install --skill {' --skill '.join(REQUIRED_ORCA_SKILLS)}")
+    if "pi" in harnesses:
+        passed = " ".join(x for r in CONFIG_ROLES
+                          if role_settings(cfg, r)["harness"] == "pi"
+                          for x in start_args(role_settings(cfg, r)))
+        src = (REPO_PI_EXTENSIONS if REPO_PI_EXTENSIONS.is_dir()
+               else "<orca-bots checkout>/plugins/orca-bots/pi-extensions")
+        for ext in REQUIRED_PI_EXTENSIONS:
+            home = PI_EXTENSIONS_HOME / f"{ext}.ts"
+            line(home.exists() or f"/{ext}.ts" in passed,
+                 f"pi: extension `{ext}` ({home})",
+                 f"ln -s {src}/{ext}.ts {PI_EXTENSIONS_HOME}/")
     print("all good" if not problems else f"{problems} problem(s)")
     sys.exit(1 if problems else 0)
 
