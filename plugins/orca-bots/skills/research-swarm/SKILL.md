@@ -18,6 +18,7 @@ you ⇄ user: question → scope (criteria, hypotheses, budget) → [scope appro
               experimenter × n  (run code in a throwaway worktree)     ─┘
               you: analyse → update hypotheses → next directions
   stop: answered (every success criterion met, with evidence) · budget spent · dead end
+  report: you write it · reporter ×1 draws its evidence (D3, one offline HTML page)
   end:  research report Accepted in docs/research/ → plan-swarm, or delivered alone
 ```
 
@@ -227,11 +228,24 @@ To continue after any of these, run `RSWARM resume --epic <slug>
    claim cites the result it rests on (`w2/pool-sweep`), and every number
    says how it was measured. Negative results and dead ends go in too:
    they save the next person a wave.
-2. Show the user the report, leading with the answer and how sure we
-   are. Ask: **Accept (Recommended)**, **Revise** (notes under "Other").
-   On accept, set `Status: Accepted`, then run `RSWARM accept --epic <slug>`.
-   It commits the report, and only that file, on the research branch.
-3. Ask what comes next, with options:
+2. **Figures.** When the results carry `data`, run
+   `RSWARM report-figures --epic <slug>` and end your turn. It launches the
+   **reporter**, which turns the evidence your report cites into D3
+   figures: one self-contained page, `docs/research/NNNN-<slug>.html`, next
+   to the report. The reporter names the results each figure draws; the
+   helper fills in their recorded data, so no number on the page is typed
+   by hand. When it reports, open the page and check that every figure
+   carries a claim your report makes, with the same numbers. For anything
+   off, send it what to fix (Orca `orchestration send` to its dispatch, or
+   `reply` to its question); it rebuilds and reports again. If it found
+   something in the data your report does not say, decide whether the
+   report needs it. Skip this step when no result has data.
+3. Show the user the report and the figures page, leading with the answer
+   and how sure we are. Ask: **Accept (Recommended)**, **Revise** (notes
+   under "Other"). On accept, set `Status: Accepted`, then run
+   `RSWARM accept --epic <slug>`. It commits the report and its figures
+   page, and nothing else, on the research branch.
+4. Ask what comes next, with options:
    - **Plan a change from it (Recommended** when the answer calls for
      one**)**: run `RSWARM handoff --epic <slug>`. It prints how
      plan-swarm picks the research up, on the same branch: its ADR starts
@@ -240,7 +254,7 @@ To continue after any of these, run `RSWARM resume --epic <slug>
      way the user chose at init (a `merge` pushes only with `--push`,
      which needs its own yes).
    - **Keep it on the branch for now**.
-4. `RSWARM cleanup --epic <slug>` releases every session and removes any
+5. `RSWARM cleanup --epic <slug>` releases every session and removes any
    experiment worktree that is left. The research worktree stays for
    plan-swarm or delivery.
 

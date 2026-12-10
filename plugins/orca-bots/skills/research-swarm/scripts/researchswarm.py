@@ -32,6 +32,11 @@ session cleanup, delivery), so imple-swarm must be installed next to it.
   close-wave --epic SLUG --file F record the lead's analysis; release the wave
   hypotheses --epic SLUG          the hypothesis register
   report-new --epic SLUG          create docs/research/NNNN-<slug>.md from the template
+  report-figures --epic SLUG      launch the reporter: D3 figures of the results,
+                                  as a self-contained docs/research/NNNN-<slug>.html
+  figures --epic --file F --html H
+                                  check the figure manifest against the recorded
+                                  results; build the page (the reporter calls this)
   accept --epic SLUG              the user accepted the report; commit it
   handoff --epic SLUG             how plan-swarm starts an ADR from this research
   deliver --epic SLUG             land the report alone (no plan-swarm), as decided at init
@@ -50,7 +55,7 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 NAME = "research-swarm"
-LAUNCH_ROLES = ("explorer", "experimenter")
+LAUNCH_ROLES = ("explorer", "experimenter", "reporter")
 EXP_KINDS = ("explore", "experiment")
 OUTCOMES = ("supports", "refutes", "inconclusive")
 H_STATUS = ("open", "supported", "refuted", "inconclusive", "dropped")
@@ -68,6 +73,7 @@ DEFAULT_CONFIG = {
         "lead": {"harness": "claude", "model": "opus", "effort": "high"},
         "explorer": {"harness": "claude", "model": "opus", "effort": "medium"},
         "experimenter": {"harness": "claude", "model": "opus", "effort": "medium"},
+        "reporter": {"harness": "claude", "model": "opus", "effort": "high"},
     },
     "limits": {"max_waves": 5, "max_parallel_workers": 4,
                "auto_trust_swarm_folders": True},
@@ -820,6 +826,142 @@ def cmd_report_new(a):
     print(f"evidence to cite: {sw.state_dir(a.epic) / 'waves'}")
 
 
+D3_FILE = SKILL_DIR / "assets" / "d3.v7.9.0.min.js"
+DATA_SLOT = '<script id="research-data" type="application/json"></script>'
+D3_SLOT = '<script id="d3"></script>'
+SRC_RE = re.compile(r"^(w\d+/[A-Za-z0-9._-]+)(?::([A-Za-z0-9_.-]+))?$")
+
+
+def data_at(rec, path):
+    cur = rec
+    for k in (path or "data").split("."):
+        if isinstance(cur, dict) and k in cur:
+            cur = cur[k]
+        elif isinstance(cur, list) and k.isdigit() and int(k) < len(cur):
+            cur = cur[int(k)]
+        else:
+            return None
+    return cur
+
+
+def data_keys(rec, path="data", depth=0):
+    """Leaf paths of a result's data, with their shape, for the reporter."""
+    v = data_at(rec, path)
+    if isinstance(v, dict) and depth < 4:
+        return [x for k in v for x in data_keys(rec, f"{path}.{k}", depth + 1)]
+    shape = (f"list of {len(v)}" if isinstance(v, list) else type(v).__name__)
+    return [f"{path} ({shape})"]
+
+
+def report_html_path(e):
+    return Path(e["workspace"]) / Path(e["report"]).with_suffix(".html")
+
+
+def cmd_report_figures(a):
+    e = epic_json(a.epic)
+    if e.get("phase") != "reporting" or not e.get("report"):
+        die("the reporter follows `report-new`: draft the written report first")
+    res = all_results(a.epic)
+    if not any((r.get("data") or {}) for r in res.values()):
+        die("no recorded result has `data`; there is nothing to draw. The written "
+            "report stands alone")
+    rd = sw.state_dir(a.epic) / "report"
+    rd.mkdir(parents=True, exist_ok=True)
+    avail = []
+    for ref, r in sorted(res.items()):
+        keys = data_keys(r) if r.get("data") else []
+        avail.append(f"- `{ref}` ({r.get('kind')}, {r.get('status')}"
+                     f"{', ' + r['outcome'] if r.get('outcome') else ''}, "
+                     f"hypothesis {r.get('hypothesis')}): {r.get('summary', '')}"
+                     + ("".join(f"\n  - `{ref}:{k}`" for k in keys) if keys else
+                        "\n  - no data"))
+    assignment = (
+        f"Written report (the source of every claim): `{Path(e['workspace']) / e['report']}`\n\n"
+        f"Hypothesis register: `{sw.state_dir(a.epic) / 'hypotheses.json'}`\n\n"
+        f"Results, one file each: `{sw.state_dir(a.epic) / 'waves'}/<wave>/result-<exp>.json`\n\n"
+        f"Write the page source to `{rd / 'figures-src.html'}` and the figure manifest to "
+        f"`{rd / 'figures.json'}`. The finished page is built to "
+        f"`{report_html_path(e)}`.\n\n"
+        "Data you can draw (source refs, `<result>:<path>`):\n" + "\n".join(avail) + "\n")
+    brief = sw.write_brief(a.epic, "reporter", sw.render("reporter", a.epic, "report",
+                                                          assignment))
+    out = sw.start_role("reporter", a.epic, f"{a.epic}/report: figures",
+                        f"path:{e['workspace']}", a.dry_run, spec_file=brief)
+    if not a.dry_run:
+        update_epic(a.epic, reporter=out.get("dispatch"))
+    print(json.dumps({k: out.get(k) for k in ("command", "dispatch", "mode")}, indent=2))
+
+
+def cmd_figures(a):
+    e = epic_json(a.epic)
+    if e.get("phase") != "reporting" or not e.get("report"):
+        die("figures follow `report-new`")
+    man = read_json(a.file)
+    figs = man.get("figures") if isinstance(man, dict) else None
+    html = Path(a.html).read_text()
+    res = all_results(a.epic)
+    errs, used, seen = [], {}, set()
+    if not isinstance(figs, list) or not figs:
+        errs.append("figures must be a non-empty list")
+        figs = []
+    for i, f in enumerate(figs):
+        fid = f.get("id") or ""
+        tag = f"figure {fid or '#' + str(i)}"
+        if not re.fullmatch(r"fig-[a-z0-9-]+", fid):
+            errs.append(f"{tag}: id must look like fig-<name> (lowercase)")
+        elif fid in seen:
+            errs.append(f"{tag}: duplicate id")
+        seen.add(fid)
+        for k in ("title", "takeaway", "chart", "caption"):
+            if not f.get(k):
+                errs.append(f"{tag}: {k} is required")
+        if f.get("hypothesis") and f["hypothesis"] not in load_h(a.epic):
+            errs.append(f"{tag}: no hypothesis {f['hypothesis']}")
+        if not f.get("sources"):
+            errs.append(f"{tag}: sources are required: the recorded results it draws")
+        for src in f.get("sources") or []:
+            m = SRC_RE.match(str(src))
+            r = res.get(m.group(1)) if m else None
+            if not m:
+                errs.append(f"{tag}: source {src!r} must look like w2/exp or w2/exp:data.key")
+            elif r is None:
+                errs.append(f"{tag}: {m.group(1)} is not a recorded result")
+            elif data_at(r, m.group(2)) in (None, {}, []):
+                errs.append(f"{tag}: {src} has no data")
+            else:
+                used[m.group(1)] = r
+        if fid and f'id="{fid}"' not in html:
+            errs.append(f'{tag}: the page has no element with id="{fid}"')
+    for slot in (DATA_SLOT, D3_SLOT):
+        if html.count(slot) != 1:
+            errs.append(f"the page must contain {slot} exactly once")
+    if re.search(r"<script[^>]*\ssrc=", html, re.I) or \
+            re.search(r"<link[^>]+stylesheet[^>]*https?:|@import\s+url\(\s*['\"]?https?:", html, re.I):
+        errs.append("the page must be self-contained: no external scripts or "
+                    "stylesheets (D3 and the data are filled in by `figures`)")
+    if errs:
+        die("; ".join(errs))
+    bundle = {"research": a.epic, "report": e["report"], "built": now(),
+              "figures": figs,
+              "results": {ref: {k: r.get(k) for k in ("kind", "status", "outcome",
+                                                      "hypothesis", "summary", "data",
+                                                      "environment", "runs")}
+                          for ref, r in sorted(used.items())}}
+    data_js = json.dumps(bundle, indent=1).replace("</", "<\\/")
+    page = html.replace(DATA_SLOT, f'<script id="research-data" type="application/json">'
+                                   f"{data_js}</script>")
+    page = page.replace(D3_SLOT, f'<script id="d3">{D3_FILE.read_text()}</script>')
+    out = report_html_path(e)
+    rd = sw.state_dir(a.epic) / "report"
+    rd.mkdir(parents=True, exist_ok=True)
+    write_json(rd / "figures.json", man)
+    if Path(a.html).resolve() != (rd / "figures-src.html").resolve():
+        (rd / "figures-src.html").write_text(html)
+    out.write_text(page)
+    update_epic(a.epic, figures=str(out.relative_to(e["workspace"])))
+    print(f"{len(figs)} figure(s) from {len(used)} result(s) -> {out}")
+
+
 def report_status(text):
     m = re.search(r"^\s*-?\s*\**Status\**:?\**\s*:?\s*([A-Za-z]+)", text, re.M | re.I)
     return m.group(1).capitalize() if m else None
@@ -837,18 +979,22 @@ def cmd_accept(a):
         die(f"set the report's Status to Accepted first ({path})")
     if git("symbolic-ref", "--short", "-q", "HEAD", cwd=ws) != e["branch"]:
         die(f"workspace is not on the research branch {e['branch']}")
+    paths = [rel] + ([e["figures"]] if e.get("figures") else [])
+    if e.get("reporter") and not e.get("figures"):
+        print("note: the reporter was launched but built no figures; committing the "
+              "written report alone")
     sha = git("log", "-1", "--format=%H", "--", rel, cwd=ws)
-    if git("status", "--porcelain", "--", rel, cwd=ws):
-        git("add", "--", rel, cwd=ws)
+    if git("status", "--porcelain", "--", *paths, cwd=ws):
+        git("add", "--", *paths, cwd=ws)
         m = re.match(r"#\s*(\d+)\.?\s*(.+)", text.strip().splitlines()[0])
         title = f"{m.group(1)} {m.group(2).strip()}" if m else path.stem
-        out, err = git("commit", "-m", f"docs(research): {title}", "--only", "--", rel,
+        out, err = git("commit", "-m", f"docs(research): {title}", "--only", "--", *paths,
                        cwd=ws, check=True)
         if out is None:
             die(f"committing {rel} failed: {err}", code=1)
         sha = git("rev-parse", "HEAD", cwd=ws)
     update_epic(a.epic, phase="accepted", accepted=now(), report_commit=sha)
-    print(f"accepted {rel}; committed as {sha[:10]} on {e['branch']}")
+    print(f"accepted {', '.join(paths)}; committed as {sha[:10]} on {e['branch']}")
 
 
 def cmd_handoff(a):
@@ -958,6 +1104,10 @@ def main():
     cmd("resume", cmd_resume).add_argument(
         "--more-waves", type=int, default=0, help="the user allowed this many more waves")
     cmd("report-new", cmd_report_new)
+    cmd("report-figures", cmd_report_figures, dry=True)
+    c = cmd("figures", cmd_figures)
+    c.add_argument("--file", required=True, help="figure manifest (figures.json)")
+    c.add_argument("--html", required=True, help="the page source with the two slots")
     cmd("accept", cmd_accept)
     cmd("handoff", cmd_handoff)
     c = cmd("deliver", cmd_deliver, dry=True)
