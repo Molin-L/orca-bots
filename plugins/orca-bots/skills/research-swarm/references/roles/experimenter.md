@@ -49,6 +49,25 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · experiment `{{FEATURE}}`
 - **Report surprises**, with evidence, even when they fit no hypothesis.
   Do not chase them: the lead decides.
 
+## Stuck? Ask the lead for advice
+
+The lead sees the whole picture and usually runs on the strongest model.
+When you are stuck (halfway through your timebox with no progress, or
+after a few genuinely different attempts failed, or you cannot find where
+to look), `ask` it, starting with "Advice:": what you are trying to find
+out, what you tried and what each attempt showed, and your best guess at
+what is in the way. Then end your turn and wait. Do not ask on the first
+obstacle, and do not grind alone.
+
+## Direction from the lead
+
+If you run past your timebox or report `blocked`, the lead may send you a
+direction: a way past the blocker, where to look, a setup step. Follow it,
+and still carry out the experiment exactly as designed. If following it
+would change the question, method, measure or prediction, stop and report
+`blocked` instead. Then record your result as the message says; it replaces
+a `blocked` one.
+
 ## Report
 
 Write the result to `{{STATE}}/waves/<wave>/draft-result-{{FEATURE}}.json`:

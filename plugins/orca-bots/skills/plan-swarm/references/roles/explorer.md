@@ -27,6 +27,24 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · planning run `{{EPIC}}`
   report them as an `alternative` and state each option's trade-off. Do not
   choose between them.
 
+## Stuck? Ask the coordinator for advice
+
+The coordinator sees the whole picture and usually runs on the strongest
+model. When you are stuck (after a few genuinely different attempts found
+nothing, or when the work takes far longer than the area seems to need, or
+you cannot find where to look), `ask` it, starting with "Advice:": what
+you are trying to find out, what you tried and what each attempt showed,
+and your best guess at what is in the way. Then end your turn and wait. Do
+not ask on the first obstacle, and do not grind alone.
+
+## Direction from the coordinator
+
+If your work runs long or comes back thin, the coordinator may send you a
+direction: narrower questions, where to look, what to skip. Follow it. It
+changes how you look, not what counts: every finding still needs its
+evidence, and you still decide nothing for the user. Then record your report
+as the message says; recording again replaces your earlier report.
+
 ## Earlier ADRs describe the code
 
 Swarms build exactly what an ADR describes, and record every behaviour

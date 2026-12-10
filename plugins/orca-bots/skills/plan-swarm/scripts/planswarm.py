@@ -27,6 +27,10 @@ session cleanup), so the imple-swarm skill must be installed next to this one.
   challenge --epic SLUG           launch the challenger for the current round
   challenge-record --epic --round record the challenger's report (challenger calls)
   round-status --epic SLUG        what each session of the round reported
+  attention --epic SLUG           sessions running long, explorers coming back
+                                  empty, rounds that stop converging
+  steer --epic --area A|--challenger --file F
+                                  your direction to a struggling session
   close-round --epic SLUG         count what is new, decide converged or not
   accept --epic SLUG              the user accepted the final ADR
   handoff --epic SLUG             validate the imple-swarm plan, print how to run it
@@ -61,7 +65,9 @@ DEFAULT_CONFIG = {
         "challenger": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
     "limits": {"max_rounds": 4, "max_parallel_explorers": 4,
-               "auto_trust_swarm_folders": True},
+               "auto_trust_swarm_folders": True,
+               # `attention` flags a session that has not reported after this long
+               "expected_explorer_min": 20, "expected_challenger_min": 20},
 }
 
 
@@ -409,6 +415,87 @@ def cmd_round_status(a):
     print(json.dumps(round_counts(a.epic, r), indent=2))
 
 
+def round_launch(epic, r, area):
+    title = (f"{epic}/r{r}: challenge" if area is None else f"{epic}/r{r}/{area}: explore")
+    ls = [l for l in sw.launches_for(epic, f"{epic}/r{r}") if l["title"] == title]
+    return ls[-1] if ls else None
+
+
+def cmd_attention(a):
+    r = current_round(a.epic)
+    if not r:
+        print("no exploration round yet")
+        return
+    lim = sw.load_config()["limits"]
+    rd, areas, done, chall = round_state(a.epic, r)
+    hits = []
+    closed = (rd / "summary.json").exists()
+    if not closed:
+        waiting = [(ar, lim["expected_explorer_min"]) for ar in areas if not done[ar]]
+        if all(done.values()) and not chall and round_launch(a.epic, r, None):
+            waiting.append((None, lim["expected_challenger_min"]))
+        for ar, exp in waiting:
+            l = round_launch(a.epic, r, ar)
+            took = sw.minutes_since(l["at"]) if l else None
+            if took is not None and took > exp:
+                hits.append(f"{ar or 'challenger'}: no report after {took:.0f} min "
+                            f"(expected {exp})")
+    for ar in areas:
+        if done[ar]:
+            fs = read_json(rd / f"findings-{ar}.json")["findings"]
+            if fs and all(f["kind"] == "unknown" for f in fs):
+                hits.append(f"{ar}: came back with only unknowns ({len(fs)})")
+            elif not fs:
+                hits.append(f"{ar}: came back with no findings")
+    sums = [read_json(round_dir(a.epic, i) / "summary.json") for i in range(1, r + 1)
+            if (round_dir(a.epic, i) / "summary.json").exists()]
+    if len(sums) >= 2 and not sums[-1]["converged"] and \
+            sums[-1]["new_decision_findings"] >= sums[-2]["new_decision_findings"] > 0:
+        hits.append(f"not converging: rounds {sums[-2]['round']}-{sums[-1]['round']} "
+                    f"found {sums[-2]['new_decision_findings']} then "
+                    f"{sums[-1]['new_decision_findings']} new decision-level findings")
+    steered = sw.load_jsonl(rd / "steers.jsonl")
+    if hits and steered:
+        hits.append(f"you already stepped in {len(steered)} time(s) this round")
+    print("\n".join(f"- {h}" for h in hits) if hits else "nothing needs you to step in")
+
+
+def cmd_steer(a):
+    r = current_round(a.epic)
+    if not r:
+        die("no round yet")
+    rd, areas, done, chall = round_state(a.epic, r)
+    if (rd / "summary.json").exists():
+        die(f"round {r} is closed; put the direction in the next round's areas")
+    if bool(a.area) == bool(a.challenger):
+        die("give exactly one of --area A or --challenger")
+    if a.area and a.area not in areas:
+        die(f"area {a.area} is not in round {r}")
+    who = a.area or None
+    l = round_launch(a.epic, r, who)
+    if not l:
+        die(f"no session recorded for {a.area or 'the challenger'} in round {r}")
+    text = Path(a.file).read_text().strip()
+    if not text:
+        die("the direction file is empty")
+    reported = done[who] if who else chall is not None
+    rec_cmd = (f"finding --epic {a.epic} --round {r} --area {who}" if who
+               else f"challenge-record --epic {a.epic} --round {r}")
+    lines = ["## Direction from the coordinator", "",
+             "The coordinator looked at why this is taking long or coming back thin, "
+             "and decided how you should go on. Follow it. It changes how you look, "
+             "not what you report: every finding still needs its evidence, and "
+             "the ADR is still the user's to decide.", "", text, ""]
+    lines.append(f"Then record your report again with `{rec_cmd}` (it replaces the "
+                 "earlier one) and report done." if reported else
+                 f"Then record your report with `{rec_cmd}` and report done.")
+    n = sw.send_steer(a.epic, rd, f"r{r}-{who or 'challenger'}", l["dispatch"],
+                      f"r{r} {who or 'challenger'}: coordinator direction", text, lines,
+                      {"round": r, "to": who or "challenger", "reported_before": reported},
+                      a.dry_run, reply_to=a.reply_to)
+    print(f"sent direction {n} to {who or 'the challenger'} (dispatch {l['dispatch']})")
+
+
 def cmd_close_round(a):
     r = current_round(a.epic)
     rd, areas, done, chall = round_state(a.epic, r)
@@ -418,6 +505,7 @@ def cmd_close_round(a):
     c["open_questions"] = a.open_questions
     c["converged"] = (c["new_decision_findings"] == 0 and c["challenge"] == "converged"
                       and a.open_questions == 0)
+    c["steers"] = len(sw.load_jsonl(rd / "steers.jsonl"))
     c["closed"] = now()
     (rd / "adr-after.md").write_text(adr_path(a.epic).read_text())
     write_json(rd / "summary.json", c)
@@ -579,6 +667,12 @@ def main():
     c.add_argument("--round", type=int, required=True)
     c.add_argument("--file", required=True)
     cmd("round-status", cmd_round_status).add_argument("--round", type=int)
+    cmd("attention", cmd_attention)
+    c = cmd("steer", cmd_steer, dry=True)
+    c.add_argument("--area")
+    c.add_argument("--challenger", action="store_true")
+    c.add_argument("--file", required=True, help="the direction, as markdown")
+    c.add_argument("--reply-to", help="message id of the session's `ask` this answers")
     cmd("close-round", cmd_close_round, dry=True).add_argument(
         "--open-questions", type=int, required=True,
         help="questions for the user this round raised that are still unanswered")

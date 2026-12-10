@@ -1405,14 +1405,15 @@ def read_direction(a):
 def direction_lines(epic, feature, d):
     n = len(load_steers(epic, feature)) + 1
     return [f"## Coordinator's direction (steer-{n}, serves {d['plan_ref']})", "",
-            "The coordinator looked at why this feature is struggling and decided how "
+            "The coordinator looked at why this feature is struggling (or at what you "
+            "asked advice on) and decided how "
             "to proceed. Follow it: it is part of the plan for this feature now, and "
             "the reviewer checks against it. It decides how to build the plan, not "
             "what: if it seems to change the plan's goal, scope or acceptance, ask "
             "(clarification) instead of guessing.", "", d["text"]]
 
 
-def record_steer(epic, feature, d, via, state_before):
+def record_steer(epic, feature, d, via, state_before, asked=False):
     fd = fdir(epic, feature)
     n = len(load_steers(epic, feature)) + 1
     path = fd / f"steer-{n}.md"
@@ -1420,12 +1421,39 @@ def record_steer(epic, feature, d, via, state_before):
     f = load_feature(epic, feature)
     rec = {"n": n, "at": now(), "via": via, "plan_ref": d["plan_ref"],
            "file": str(path), "state_before": state_before,
-           "extra_round": d["extra_round"],
+           "extra_round": d["extra_round"], "asked": asked,
            "rounds_used": len(reviews_of(epic, feature))}
     with open(fd / "steers.jsonl", "a") as fh:
         fh.write(json.dumps(rec) + "\n")
     if d["extra_round"]:
         save_feature(epic, feature, steer_rounds=f.get("steer_rounds", 0) + 1)
+    return n
+
+
+def deliver_direction(dispatch, subject, body, reply_to, dry):
+    """A direction answers the worker's `ask` when reply_to names it (Orca
+    wakes the worker with the reply); otherwise it is a new message."""
+    if reply_to:
+        orca(["orchestration", "reply", "--id", reply_to, "--body-file", str(body)], dry)
+    else:
+        orca(["orchestration", "send", "--to", f"dispatch:{dispatch}", "--type",
+              "handoff", "--subject", subject, "--body-file", str(body)], dry)
+
+
+def send_steer(epic, log_dir, name, dispatch, subject, text, lines, rec, dry,
+               reply_to=None):
+    """Send a direction to a running worker and record it in log_dir
+    (steer-<n>.md + steers.jsonl). Shared by plan-swarm and research-swarm."""
+    log_dir = Path(log_dir)
+    n = len(load_jsonl(log_dir / "steers.jsonl")) + 1
+    body = write_brief(epic, f"steer-{name}-{n}", "\n".join(lines))
+    deliver_direction(dispatch, subject, body, reply_to, dry)
+    if not dry:
+        path = log_dir / f"steer-{n}.md"
+        path.write_text(text + "\n")
+        with open(log_dir / "steers.jsonl", "a") as fh:
+            fh.write(json.dumps(dict(rec, n=n, at=now(), file=str(path),
+                                     asked=bool(reply_to))) + "\n")
     return n
 
 
@@ -1519,14 +1547,14 @@ def cmd_steer(a):
     lines += ["", "Commit, then report done again with worker_done."]
     n = len(load_steers(a.epic, a.feature)) + 1
     body = write_brief(a.epic, f"steer-{a.feature}-{n}", "\n".join(lines))
-    orca(["orchestration", "send", "--to", f"dispatch:{f['implementor']}",
-          "--type", "handoff", "--subject", f"{a.feature}: coordinator direction",
-          "--body-file", str(body)], a.dry_run)
+    deliver_direction(f["implementor"], f"{a.feature}: coordinator direction", body,
+                      a.reply_to, a.dry_run)
     if not a.dry_run:
-        record_steer(a.epic, a.feature, d, "steer", state)
+        record_steer(a.epic, a.feature, d, "steer", state, asked=bool(a.reply_to))
         if state == "review_failed":
             save_feature(a.epic, a.feature, state="rework")
-    print(f"sent direction steer-{n} to dispatch {f['implementor']}"
+    print(f"{'answered the ask with' if a.reply_to else 'sent'} direction steer-{n} "
+          f"to dispatch {f['implementor']}"
           + (" (+1 review round)" if d["extra_round"] else ""))
 
 
@@ -2064,7 +2092,8 @@ def cmd_report(a):
                                f"({x.get('why', '')})")
             if steers:
                 det += ["", "The coordinator stepped in:"] + [
-                    f"- steer-{x['n']} after {x['rounds_used']} review round(s), while "
+                    f"- steer-{x['n']}{' (the implementor asked for advice)' if x.get('asked') else ''}"
+                    f" after {x['rounds_used']} review round(s), while "
                     f"{x['state_before']} (serves {x['plan_ref']}"
                     f"{'; +1 round' if x.get('extra_round') else ''}): "
                     f"{cell(Path(x['file']).read_text().strip().splitlines()[0]) if Path(x['file']).exists() else x['file']}"
@@ -2184,6 +2213,8 @@ def main():
                    "ADR section it serves")
     c.add_argument("--extra-round", action="store_true",
                    help="grant one more review round (required after a failed review)")
+    c.add_argument("--reply-to", help="the message id of the implementor's `ask` this "
+                   "answers (it is woken with the direction)")
     cmd("review", cmd_review, feature=True).add_argument("--file", required=True)
     c = cmd("gap", cmd_gap, feature=True)
     c.add_argument("--by", required=True, choices=["implementor", "reviewer", "coordinator"])

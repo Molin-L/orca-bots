@@ -22,6 +22,40 @@ you ⇄ user: need → draft ADR → questions ⇄ answers → [draft approved]
 **Load the `orchestration` skill now.** It handles wake-ups, `reply` and
 escalations; this skill sets the planning rules.
 
+## Step in when a session struggles
+
+The user usually runs you on their strongest model. Use it when a session
+struggles, instead of waiting it out or running round after round.
+`PSWARM attention --epic <slug>` lists what needs you, and why:
+- an explorer or the challenger has not reported past
+  `limits.expected_explorer_min` / `expected_challenger_min`
+- an explorer came back with only `unknown` findings, or none
+- the rounds stop converging: a round found as many new decision-level
+  findings as the one before
+Run it on every wake. A session may also ask you for advice when it is
+stuck ("Advice: …" in an `ask`); answer it the same way.
+
+**How.** Look for yourself first: read what the session has said so far
+(the `orchestration` skill shows you how), then the code where its area
+points. Most often the area was too broad, aimed at the wrong place, or
+asks something the code cannot answer. Then either:
+- write a direction to a file (narrow the area, point at the files or the
+  history that answer it, say what to skip) and send it:
+  `PSWARM steer --epic <slug> --area <id> --file <direction.md>`, or
+  `--challenger` for the challenger. Add `--reply-to <message id>` when it
+  answers the session's advice request. The session then records its
+  report (again, if it already had).
+- or settle the question yourself, reading the code, and fold it into the
+  ADR as a fact with its evidence.
+
+When rounds stop converging, do not run another round of the same areas.
+Find out why: a decision the user has not made, which every round runs into
+(ask them now), or an ADR that tries to decide too much at once (propose
+splitting it). Bring the user your diagnosis and options.
+
+Stepping in changes how the sessions look, never who decides: the ADR's
+decisions stay the user's.
+
 `PSWARM` means `python3 <skill-dir>/scripts/planswarm.py`, where
 `<skill-dir>` is this file's directory. It needs the **imple-swarm** skill
 installed next to this one, because it reuses that skill's launcher and plan
@@ -107,7 +141,8 @@ your answers' new assumptions.
 1. `PSWARM explore --epic <slug> --areas <file>` starts one explorer per
    area, in parallel, in your workspace. They are read-only. End your
    turn.
-2. When an explorer reports, check `PSWARM round-status --epic <slug>`.
+2. When an explorer reports, check `PSWARM round-status --epic <slug>`
+   and `PSWARM attention --epic <slug>`; step in on what it lists (above).
    Once every area has reported, run `PSWARM challenge --epic <slug>` and
    end your turn.
 3. When the challenger reports, **fold the round into the ADR**:

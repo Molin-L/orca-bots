@@ -25,6 +25,10 @@ session cleanup, delivery), so imple-swarm must be installed next to it.
   result --epic --wave --exp --file
                                   record one worker's result (workers call this)
   wave-status --epic SLUG         who has reported in the current wave
+  attention --epic SLUG           workers past their timebox, blocked results,
+                                  a search that has stopped moving
+  steer --epic --exp X --file F   your direction to a struggling worker (how to
+                                  run the experiment as designed, never a new design)
   close-wave --epic SLUG --file F record the lead's analysis; release the wave
   hypotheses --epic SLUG          the hypothesis register
   report-new --epic SLUG          create docs/research/NNNN-<slug>.md from the template
@@ -510,6 +514,78 @@ def cmd_wave_status(a):
           + ("; closed" if (wd / "analysis.json").exists() else ""))
 
 
+def cmd_attention(a):
+    w = current_wave(a.epic)
+    if not w:
+        print("no wave yet")
+        return
+    wd, wv, ids, res = wave_state(a.epic, w)
+    workers = read_json(wd / "workers.json", default={})
+    hits = []
+    if not (wd / "analysis.json").exists():
+        took = sw.minutes_since(wv.get("launched"))
+        for x in wv["experiments"]:
+            r = res.get(x["id"])
+            if not r and took is not None and took > x["timebox_min"]:
+                hits.append(f"{x['id']}: no result after {took:.0f} min "
+                            f"(timebox {x['timebox_min']})")
+            elif r and r["status"] == "blocked":
+                hits.append(f"{x['id']}: blocked: {r.get('blocked_by', '')[:120]}")
+            elif r and r.get("outcome") == "inconclusive":
+                hits.append(f"{x['id']}: inconclusive: {r['summary'][:120]}")
+        missing = [x["id"] for x in wv["experiments"] if x["id"] not in workers]
+        if missing:
+            hits.append(f"no worker running for {', '.join(missing)} (launch failed?)")
+    moved = {}
+    for h in load_h(a.epic).values():
+        for st in h["history"]:
+            if st.get("from") != st.get("to"):
+                moved[st["wave"]] = moved.get(st["wave"], 0) + 1
+    closed = [i for i in range(1, w + 1) if (wave_dir(a.epic, i) / "analysis.json").exists()]
+    if len(closed) >= 2 and not any(moved.get(i) for i in closed[-2:]):
+        hits.append(f"the search has stopped moving: waves {closed[-2]}-{closed[-1]} "
+                    "changed no hypothesis")
+    steered = sw.load_jsonl(wd / "steers.jsonl")
+    if hits and steered:
+        hits.append(f"you already stepped in {len(steered)} time(s) this wave")
+    print("\n".join(f"- {h}" for h in hits) if hits else "nothing needs you to step in")
+
+
+def cmd_steer(a):
+    w = current_wave(a.epic)
+    if not w:
+        die("no wave yet")
+    wd, wv, ids, res = wave_state(a.epic, w)
+    if (wd / "analysis.json").exists():
+        die(f"wave {w} is closed; design the fix into the next wave")
+    if a.exp not in ids:
+        die(f"no experiment {a.exp} in wave {w}")
+    wk = read_json(wd / "workers.json", default={}).get(a.exp) or {}
+    if not wk.get("dispatch"):
+        die(f"no worker recorded for {a.exp}")
+    r = res.get(a.exp)
+    if r and r["status"] == "done":
+        die(f"{a.exp} is done ({r.get('outcome')}); a result is not re-run to get "
+            "another answer. Design a follow-up in the next wave")
+    text = Path(a.file).read_text().strip()
+    if not text:
+        die("the direction file is empty")
+    lines = ["## Direction from the lead", "",
+             "The lead looked at why this experiment is stuck and decided how you "
+             "should go on. Follow it. It changes how you carry out the experiment "
+             "as designed (setup, where to look, how to get past the blocker), never "
+             "its question, method, measure or prediction. If following it would "
+             "change those, stop and report blocked instead.", "", text, "",
+             f"Then record your result with `result --epic {a.epic} --wave {w} --exp "
+             f"{a.exp}`" + (" (it replaces the blocked one)" if r else "")
+             + " and report done."]
+    n = sw.send_steer(a.epic, wd, f"w{w}-{a.exp}", wk["dispatch"],
+                      f"w{w} {a.exp}: lead direction", text, lines,
+                      {"wave": w, "exp": a.exp, "status_before": r["status"] if r else "running"},
+                      a.dry_run, reply_to=a.reply_to)
+    print(f"sent direction {n} to {a.exp} (dispatch {wk['dispatch']})")
+
+
 def save_experiment_code(epic, w, xid, wk):
     """Keep what an experimenter built (as a patch) before its worktree goes."""
     path, base = wk.get("worktree_path"), wk.get("base")
@@ -870,6 +946,11 @@ def main():
     c.add_argument("--exp", required=True)
     c.add_argument("--file", required=True)
     cmd("wave-status", cmd_wave_status).add_argument("--wave", type=int)
+    cmd("attention", cmd_attention)
+    c = cmd("steer", cmd_steer, dry=True)
+    c.add_argument("--exp", required=True)
+    c.add_argument("--file", required=True, help="the direction, as markdown")
+    c.add_argument("--reply-to", help="message id of the worker's `ask` this answers")
     c = cmd("close-wave", cmd_close_wave, dry=True)
     c.add_argument("--file", required=True)
     c.add_argument("--accept-missing", action="store_true")

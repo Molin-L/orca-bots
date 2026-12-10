@@ -26,6 +26,39 @@ escalations; this skill sets the research rules. Read
 `references/method.md` before you design the first wave: it is how you
 search.
 
+## Step in when a worker or the search struggles
+
+The user usually runs you on their strongest model. Use it when a worker is
+stuck, instead of waiting out its timebox or burning a wave.
+`RSWARM attention --epic <slug>` lists what needs you, and why:
+- a worker has no result past its experiment's `timebox_min`
+- a result is `blocked`, or `inconclusive`
+- a worker failed to launch
+- the search has stopped moving: two closed waves changed no hypothesis
+Run it on every wake. A worker may also ask you for advice when it is
+stuck ("Advice: …" in an `ask`); answer it the same way.
+
+**How.** Look for yourself first: read what the worker has said so far,
+its worktree, and the code or environment it is stuck on. Find what is
+really in the way: a missing setup step, the wrong place to look, a broken
+environment, a method that cannot work here. Then:
+- if the experiment can still run **as designed**, write the way past the
+  blocker to a file and send it:
+  `RSWARM steer --epic <slug> --exp <id> --file <direction.md>` (add
+  `--reply-to <message id>` when it answers the worker's advice request). The worker
+  then records its result (replacing a `blocked` one). A direction changes
+  how the experiment is carried out, never its question, method, measure or
+  prediction.
+- if the design itself is wrong, do not steer: let it report `blocked`, and
+  design a better experiment in the next wave. A `done` result is never
+  re-run to get another answer.
+
+When the search stops moving, do not launch another wave of the same kind.
+Step back: re-rank the hypotheses with method.md, look for a decisive
+experiment, a direction no wave has tried, or an oracle that prunes; or
+bring the user the dead end with options (narrow the question, more budget,
+stop).
+
 `RSWARM` means `python3 <skill-dir>/scripts/researchswarm.py`, where
 `<skill-dir>` is this file's directory. It needs the **imple-swarm** skill
 installed next to this one, because it reuses that skill's launcher. Write
@@ -138,7 +171,8 @@ enforce them:
 
 1. `RSWARM wave --epic <slug> --file <file>` validates the design and
    launches every worker in parallel. End your turn.
-2. Workers report with `result`. Check `RSWARM wave-status --epic <slug>`.
+2. Workers report with `result`. Check `RSWARM wave-status --epic <slug>`
+   and `RSWARM attention --epic <slug>`; step in on what it lists (above).
    A worker that hits a wall asks you (Orca `ask`). Answer within the
    experiment's design, or tell it to stop and report `blocked`. Never let
    it redesign the experiment.

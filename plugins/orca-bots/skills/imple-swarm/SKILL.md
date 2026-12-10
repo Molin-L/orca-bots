@@ -104,8 +104,9 @@ runs long or keeps failing review is a sign the implementor lacks a
 decision it cannot make alone. Do not keep relaying findings round after
 round: look for yourself, and decide.
 
-**When.** `SWARM attention --epic <slug>` lists features that need you, and
-why:
+**When.** The implementor asks you for advice ("Advice: …" in an `ask`)
+when it is stuck: answer that first. You also look on your own:
+`SWARM attention --epic <slug>` lists features that need you, and why:
 - running past the plan's `estimate_min` for the feature (or the config's
   `expected_feature_min`)
 - 2 or more failed review rounds (`attention_after_failed_reviews`)
@@ -130,7 +131,9 @@ round.
    implementor.
 3. Send it with the plan ref it serves:
    - while the implementor works: `SWARM steer --epic <slug> --feature <F>
-     --file <direction.md> --plan-ref <task / acceptance / ADR section>`
+     --file <direction.md> --plan-ref <task / acceptance / ADR section>`;
+     add `--reply-to <message id>` when it answers the implementor's advice
+     request, so Orca wakes it with your answer
    - with review findings waiting: add `--direction <direction.md>
      --plan-ref <ref>` to `rework`
    - add `--extra-round` when the feature needs another review round to
@@ -242,7 +245,7 @@ Handle each wake by what woke you:
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs the user: see "Agent-added design" below |
 | ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and the user's design answers to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
 | ↳ `review_failed` | step in first (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`), with your diagnosis |
-| implementor `ask` | see "Gaps" below |
+| implementor `ask` | a clarification or fact: see "Gaps" below. **Advice** ("Advice: …", stuck on how to build it): step in (above) and answer with `SWARM steer … --reply-to <message id>` |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
 | any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new |
 
@@ -285,9 +288,10 @@ must name the plan task or ADR section that needed it.
   merges (see Phase end). Never record one yourself by hand.
 
 **Gaps.** An implementor that hits a plan-versus-environment gap, or a
-plan statement that reads two ways, records it and asks you. Anything
-else it asks (a design idea, an extra case, an option) gets "Out of scope:
-build what the plan says", and never reaches the user.
+plan statement that reads two ways, records it and asks you. An advice
+request (stuck on how) is not a gap: step in (above). Anything else it asks
+(a design idea, an extra case, an option) gets "Out of scope: build what
+the plan says", and never reaches the user.
 
 - If the plan or its decisions already answer it, reply with the
   reference.
