@@ -21,6 +21,9 @@ and everything else is a symlink; never duplicate skill content.
   `references/` + optional `scripts/` (committed executable).
 - `plugins/orca-bots/commands/<name>.md` — thin slash commands that point at
   a skill.
+- `plugins/orca-bots/pi-extensions/<name>.ts` — extensions for the pi
+  harness. Not loaded by the plugin; users symlink them into
+  `~/.pi/agent/extensions/` (see README).
 - `.agents/skills/<name>` — relative symlink to the skill dir. **Adding a
   skill means both registrations**: the `plugin.json` entry AND
   `ln -s ../../plugins/orca-bots/skills/<name> .agents/skills/<name>`.

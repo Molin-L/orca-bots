@@ -33,6 +33,20 @@ able to clone it.
 
 Then, from an Orca chat: `/orca-bots:research-swarm <question>` to research, `/orca-bots:plan-swarm <need>` to plan (from scratch or from a research report), and `/orca-bots:imple-swarm <epic>` to build (or hand it the plan that plan-swarm produced).
 
+## pi extensions
+
+For swarm roles run on the [pi](https://pi.dev) harness. Link one into pi's
+global extensions folder, which pi loads in every session (`/reload` picks up
+changes):
+
+```sh
+ln -s "$PWD/plugins/orca-bots/pi-extensions/bash-bg.ts" ~/.pi/agent/extensions/
+```
+
+| Extension | What it does |
+| --- | --- |
+| `bash-bg` | Background shell jobs, so a pi agent stays free to talk while a long command runs. Tools `bash_bg` (start, returns a job id), `bash_bg_output` (status and output tail, optional wait that Esc cuts short), `bash_bg_stop` (stops the whole process group) and `bash_bg_list`; `/bg` and `/bg stop <id>` for you. When a job ends, its exit code and output tail are sent to the agent. Jobs still running when pi exits are stopped. |
+
 ## Layout
 
 See [CLAUDE.md](CLAUDE.md).
