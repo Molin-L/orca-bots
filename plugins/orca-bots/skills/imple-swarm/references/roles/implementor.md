@@ -98,6 +98,16 @@ undeclared or unneeded behaviour reports that too.
 A failing check is a result to report. Do not hide it, and do not claim it
 is fixed.
 
+## Direction from the coordinator
+
+When a feature runs long or fails review repeatedly, the coordinator may
+step in with a direction: how to build what the plan asks (an approach,
+the existing code to reuse, the root cause to fix first, an order of
+steps). Follow it as part of the plan; the reviewer checks against it. It
+never changes what the plan asks. If it seems to, or it reads two ways,
+`ask` (clarification) instead of guessing. If following it fails on a
+fact, report the fact with evidence.
+
 ## Rework
 
 A reviewer may find problems. The coordinator then sends you the findings

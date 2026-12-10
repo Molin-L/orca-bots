@@ -17,7 +17,11 @@ drives this; roles call `gap` and `review`. Subcommands:
   ready --epic SLUG             features whose implement task is ready
   launch ROLE --epic SLUG ...   start planner | implementor | reviewer
   rework --epic --feature       send the last review's findings to the implementor
-                                (--drop N --why: strike an over-design finding)
+                                (--drop N --why: strike an over-design finding;
+                                --direction FILE: add the coordinator's direction)
+  attention --epic SLUG         features running long or failing repeatedly
+  steer --epic --feature --file the coordinator's direction to a struggling
+                                implementor (how to build it, within the plan)
   review --epic --feature       record one review round (reviewer calls this)
   gap --epic --feature ...      record a plan-vs-environment gap
   designs --epic [--pending]    agent-added designs the reviewers found
@@ -108,7 +112,10 @@ DEFAULT_CONFIG = {
         "reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
     "limits": {"max_review_rounds": 3, "max_parallel_features": 4,
-               "auto_trust_swarm_folders": True},
+               "auto_trust_swarm_folders": True,
+               # `attention` flags a feature running longer than its plan
+               # estimate_min (else this), or with this many failed reviews.
+               "expected_feature_min": 60, "attention_after_failed_reviews": 2},
 }
 
 
@@ -705,6 +712,9 @@ def check_plan(plan):
             for key in ("title", "goal", "acceptance", "tasks"):
                 if not f.get(key):
                     errors.append(f"feature {fid}: {key} missing")
+            est = f.get("estimate_min")
+            if est is not None and not (isinstance(est, int) and est > 0):
+                errors.append(f"feature {fid}: estimate_min must be a positive integer")
             if not f.get("scope"):
                 warnings.append(f"feature {fid}: no scope paths; parallel "
                                 "features may collide")
@@ -1024,7 +1034,7 @@ def cmd_launch(a):
         out = start_role("implementor", a.epic, f"{a.epic}/{a.feature}: implement",
                          f"path:{path}", a.dry_run, task=tasks["implement"][a.feature])
         if not a.dry_run:
-            save_feature(a.epic, a.feature, state="implementing", worktree=path,
+            save_feature(a.epic, a.feature, state="implementing", started=now(), worktree=path,
                          branch=branch, base_commit=base, implementor=out["dispatch"],
                          implementor_harness=out["harness"])
         print(json.dumps(out, indent=2))
@@ -1035,7 +1045,7 @@ def cmd_launch(a):
         die(f"{a.feature} is {f.get('state')}; a review follows an implementor "
             "report (implementing or rework)")
     rnd = len(reviews_of(a.epic, a.feature)) + 1
-    maxr = load_config()["limits"]["max_review_rounds"] + f.get("design_reworks", 0)
+    maxr = max_rounds(f)
     if rnd > maxr:
         die(f"{a.feature} already used {maxr} review rounds")
     known = load_designs(a.epic, a.feature).values()
@@ -1056,6 +1066,7 @@ def cmd_launch(a):
                   f"report them again as new):\n{known_txt}\n\n"
                   f"The implementor's declared designs: `{declared}`"
                   f"{'' if declared.exists() else ' (missing: the implementor declared none)'}"
+                  f"{steers_text(a.epic, a.feature)}"
                   f"\n\n{extra}")
     brief = write_brief(a.epic, f"review-{a.feature}-r{rnd}",
                         render("reviewer", a.epic, a.feature, assignment))
@@ -1179,7 +1190,6 @@ def record_designs(epic, feature, items, rnd):
 def cmd_review(a):
     fd = fdir(a.epic, a.feature)
     rec = read_json(a.file)
-    maxr = load_config()["limits"]["max_review_rounds"]
     errs = []
     if rec.get("verdict") not in VERDICTS:
         errs.append(f"verdict must be one of {VERDICTS}")
@@ -1200,7 +1210,7 @@ def cmd_review(a):
         die("; ".join(errs))
     f = load_feature(a.epic, a.feature)
     rnd = len(reviews_of(a.epic, a.feature)) + 1
-    maxr += f.get("design_reworks", 0)  # re-reviews after a design answer are free
+    maxr = max_rounds(f)
     if rnd > maxr:
         die(f"{a.feature} already has {maxr} review rounds")
     rec.update({"feature": a.feature, "round": rnd, "recorded": now(),
@@ -1297,6 +1307,7 @@ def cmd_rework(a):
     items = load_designs(a.epic, a.feature)
     redo = [y for y in items.values() if y["status"] in ("change", "remove")
             and not y.get("sent")]
+    direction = read_direction(a) if a.direction else None
     if a.drop:
         found = last.get("findings") or []
         if not a.why:
@@ -1311,7 +1322,8 @@ def cmd_rework(a):
             dict(x, dropped_by="coordinator", why=a.why, at=now()) for x in dropped)
         last["findings"] = kept
         print(f"dropped {len(dropped)} over-design finding(s): {a.why}")
-        if not redo and not any(x.get("severity") in ("blocker", "major") for x in kept):
+        if not redo and not direction and not any(
+                x.get("severity") in ("blocker", "major") for x in kept):
             if not a.dry_run:
                 write_json(fdir(a.epic, a.feature) / f"review-{last['round']}.json", last)
                 save_feature(a.epic, a.feature, state="passed")
@@ -1335,6 +1347,8 @@ def cmd_rework(a):
         for y in redo:
             lines.append(f"- {y['id']} {y['summary']} ({y['where']}): the user chose "
                          f"**{y['answer']}**. Their words: \"{y.get('note', '')}\"")
+    if direction:
+        lines += ["", *direction_lines(a.epic, a.feature, direction)]
     if last.get("plan_gaps"):
         lines += ["", "Plan gaps the reviewer saw (do not act on these; the "
                   "coordinator handles them):"] + [f"- {fmt_gap(g)}" for g in last["plan_gaps"]]
@@ -1346,11 +1360,174 @@ def cmd_rework(a):
         if a.drop:  # saved only once the send went through, so a retry sees the same numbers
             write_json(fdir(a.epic, a.feature) / f"review-{last['round']}.json", last)
         save_feature(a.epic, a.feature, state="rework")
+        if direction:
+            record_steer(a.epic, a.feature, direction, "rework", "changes_requested")
         for y in redo:
             y["sent"] = now()
         save_designs(a.epic, a.feature, items)
     print(f"sent {len(last.get('findings') or [])} finding(s) to dispatch "
           f"{f['implementor']}")
+
+
+# ---------------------------------------------------------------- stepping in
+
+def max_rounds(f):
+    """Review rounds a feature may use: the limit, plus free re-reviews after a
+    design answer, plus rounds the coordinator granted when it stepped in."""
+    return (load_config()["limits"]["max_review_rounds"] + f.get("design_reworks", 0)
+            + f.get("steer_rounds", 0))
+
+
+def load_steers(epic, feature):
+    return load_jsonl(fdir(epic, feature) / "steers.jsonl")
+
+
+def steers_text(epic, feature):
+    st = load_steers(epic, feature)
+    if not st:
+        return ""
+    return ("\n\nThe coordinator stepped in and gave the implementor these "
+            "directions. They are part of the plan for this feature: review against "
+            "them, and cite them as plan_ref `steer-<n>`:\n" + "\n".join(
+                f"- steer-{x['n']} ({x['plan_ref']}): {x['file']}" for x in st))
+
+
+def read_direction(a):
+    if not a.plan_ref:
+        die("a direction needs --plan-ref: the plan task, acceptance or ADR section "
+            "it serves (a direction decides how to build the plan, never what)")
+    text = Path(a.direction).read_text().strip()
+    if not text:
+        die("the direction file is empty")
+    return {"text": text, "plan_ref": a.plan_ref, "extra_round": bool(a.extra_round)}
+
+
+def direction_lines(epic, feature, d):
+    n = len(load_steers(epic, feature)) + 1
+    return [f"## Coordinator's direction (steer-{n}, serves {d['plan_ref']})", "",
+            "The coordinator looked at why this feature is struggling and decided how "
+            "to proceed. Follow it: it is part of the plan for this feature now, and "
+            "the reviewer checks against it. It decides how to build the plan, not "
+            "what: if it seems to change the plan's goal, scope or acceptance, ask "
+            "(clarification) instead of guessing.", "", d["text"]]
+
+
+def record_steer(epic, feature, d, via, state_before):
+    fd = fdir(epic, feature)
+    n = len(load_steers(epic, feature)) + 1
+    path = fd / f"steer-{n}.md"
+    path.write_text(d["text"] + "\n")
+    f = load_feature(epic, feature)
+    rec = {"n": n, "at": now(), "via": via, "plan_ref": d["plan_ref"],
+           "file": str(path), "state_before": state_before,
+           "extra_round": d["extra_round"],
+           "rounds_used": len(reviews_of(epic, feature))}
+    with open(fd / "steers.jsonl", "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    if d["extra_round"]:
+        save_feature(epic, feature, steer_rounds=f.get("steer_rounds", 0) + 1)
+    return n
+
+
+def minutes_since(iso):
+    try:
+        return (dt.datetime.now().astimezone() - dt.datetime.fromisoformat(iso)
+                ).total_seconds() / 60
+    except (TypeError, ValueError):
+        return None
+
+
+def attention_reasons(epic, pf, st):
+    """Why a feature needs the coordinator to step in; [] when it does not."""
+    lim = load_config()["limits"]
+    state = st.get("state", "planned")
+    if state in ("planned", "passed", "merged", "accepted", "abandoned", "blocked"):
+        return []
+    why = []
+    if state == "review_failed":
+        why.append("failed review: no rounds left")
+    est = pf.get("estimate_min") or lim["expected_feature_min"]
+    took = minutes_since(st.get("started"))
+    if took is not None and took > est:
+        why.append(f"running {took:.0f} min, expected {est}"
+                   f"{'' if pf.get('estimate_min') else ' (default)'}")
+    reviews = reviews_of(epic, pf["id"])
+    failed = [r for r in reviews if r.get("verdict") != "pass"]
+    if len(failed) >= lim["attention_after_failed_reviews"]:
+        why.append(f"{len(failed)} failed review rounds")
+    if len(reviews) >= 2:
+        key = lambda x: (x.get("file") or "", x.get("plan_ref") or "")
+        again = {key(x) for x in reviews[-1].get("findings") or []} & \
+                {key(x) for x in reviews[-2].get("findings") or []}
+        if again:
+            why.append("the same finding came back: " + ", ".join(
+                f"{f or '?'} (plan {r or '-'})" for f, r in sorted(again)))
+    gaps = load_jsonl(fdir(epic, pf["id"]) / "gaps.jsonl")
+    if len(gaps) >= 2:
+        why.append(f"{len(gaps)} gaps raised")
+    steers = load_steers(epic, pf["id"])
+    if why and steers:
+        why.append(f"already stepped in {len(steers)} time(s); "
+                   "the plan itself may be the problem")
+    return why
+
+
+def cmd_attention(a):
+    plan = load_plan(a.epic)
+    hits = 0
+    for ph in plan["phases"]:
+        for pf in ph["features"]:
+            st = load_feature(a.epic, pf["id"])
+            why = attention_reasons(a.epic, pf, st)
+            if why:
+                hits += 1
+                print(f"{pf['id']} ({st.get('state')}): {pf['title']}")
+                for w in why:
+                    print(f"  - {w}")
+    ic = load_jsonl(state_dir(a.epic) / "integration.jsonl")
+    if ic and ic[-1].get("result") != "pass":
+        hits += 1
+        print(f"epic: the last integration check failed (phase {ic[-1].get('phase')})")
+    if not hits:
+        print("nothing needs you to step in")
+
+
+def cmd_steer(a):
+    f = load_feature(a.epic, a.feature)
+    state = f.get("state")
+    if state == "changes_requested":
+        die(f"{a.feature} has review findings waiting; send your direction with them: "
+            "`rework --direction FILE --plan-ref REF`")
+    if state == "reviewing":
+        die(f"{a.feature} is being reviewed; step in when the review is recorded")
+    if state not in ("implementing", "rework", "review_failed"):
+        die(f"{a.feature} is {state}; nothing to steer")
+    if state == "review_failed" and not a.extra_round:
+        die(f"{a.feature} has no review rounds left; add --extra-round to grant one "
+            "with your direction (or ask the user: re-plan, accept, or drop)")
+    if not f.get("implementor"):
+        die(f"no implementor dispatch recorded for {a.feature}")
+    a.direction = a.file
+    d = read_direction(a)
+    lines = direction_lines(a.epic, a.feature, d)
+    if state == "review_failed":
+        last = reviews_of(a.epic, a.feature)[-1]
+        lines += ["", f"The last review (round {last['round']}) failed: "
+                  f"{last.get('summary', '')}. Its open findings:"] + [
+            f"- [{x.get('severity')}] {x.get('file', '')}: {x.get('summary', '')}. "
+            f"Fix: {x.get('fix', '-')}" for x in last.get("findings") or []]
+    lines += ["", "Commit, then report done again with worker_done."]
+    n = len(load_steers(a.epic, a.feature)) + 1
+    body = write_brief(a.epic, f"steer-{a.feature}-{n}", "\n".join(lines))
+    orca(["orchestration", "send", "--to", f"dispatch:{f['implementor']}",
+          "--type", "handoff", "--subject", f"{a.feature}: coordinator direction",
+          "--body-file", str(body)], a.dry_run)
+    if not a.dry_run:
+        record_steer(a.epic, a.feature, d, "steer", state)
+        if state == "review_failed":
+            save_feature(a.epic, a.feature, state="rework")
+    print(f"sent direction steer-{n} to dispatch {f['implementor']}"
+          + (" (+1 review round)" if d["extra_round"] else ""))
 
 
 def cmd_gap(a):
@@ -1836,7 +2013,6 @@ def cmd_status(a):
 def cmd_report(a):
     d = state_dir(a.epic)
     epic, plan = read_json(d / "epic.json"), load_plan(a.epic)
-    maxr = load_config()["limits"]["max_review_rounds"]
     ws = epic["workspace"]
     rows, details, know = [], [], []
     count = {"ok": 0, "failed": 0, "other": 0}
@@ -1858,8 +2034,11 @@ def cmd_report(a):
             trust = ("-" if not reviews and state != "review_failed" else
                      "high" if passed and len(reviews) == 1 and not gaps and indep == "yes"
                      else "medium" if passed else "low")
+            steers = load_steers(a.epic, fid)
+            if steers and trust == "high":
+                trust = "medium"
             rows.append(f"| {ph['id']} | {fid} | {f['title']} | {state} | "
-                        f"{len(reviews)}/{maxr} | {last.get('verdict', '-')} | "
+                        f"{len(reviews)}/{max_rounds(st)} | {last.get('verdict', '-')} | "
                         f"{sev['blocker']}/{sev['major']}/{sev['minor']} | {len(gaps)} | "
                         f"{indep} | **{trust}** |")
             det = [f"### {fid}: {f['title']}", "",
@@ -1883,6 +2062,13 @@ def cmd_report(a):
                 for x in r.get("dropped") or []:
                     det.append(f"- [dropped as over-design] {x.get('summary', '')} "
                                f"({x.get('why', '')})")
+            if steers:
+                det += ["", "The coordinator stepped in:"] + [
+                    f"- steer-{x['n']} after {x['rounds_used']} review round(s), while "
+                    f"{x['state_before']} (serves {x['plan_ref']}"
+                    f"{'; +1 round' if x.get('extra_round') else ''}): "
+                    f"{cell(Path(x['file']).read_text().strip().splitlines()[0]) if Path(x['file']).exists() else x['file']}"
+                    for x in steers]
             if gaps:
                 det += ["", "Gaps raised:"] + [
                     f"- by {g['by']} at {g['plan_ref']}: plan says “{g['plan_says']}”, "
@@ -1925,7 +2111,7 @@ def cmd_report(a):
              "|---|---|---|---|---|---|---|---|---|---|", *rows, "",
              "**Trust**: *high* = passed the first review, no gaps, and the reviewer ran "
              "on a different harness or model than the implementor; *medium* = passed, "
-             "but after rework, with gaps, or with a same-model reviewer; *low* = did not "
+             "but after rework, with gaps, after the coordinator stepped in, or with a same-model reviewer; *low* = did not "
              "pass review; *-* = not reviewed yet.", "", *integ, *know_sec,
              "## Per feature", "", *details]
     out = d / "report.md"
@@ -1985,6 +2171,19 @@ def main():
                    help="1-based number of a finding that asks for more than the "
                         "plan; it is not sent (repeatable)")
     c.add_argument("--why", help="with --drop: the plan ref that shows it is over-design")
+    c.add_argument("--direction", help="file with the coordinator's direction on how "
+                   "to fix it (see `steer`)")
+    c.add_argument("--plan-ref", help="with --direction: the plan task, acceptance or "
+                   "ADR section the direction serves")
+    c.add_argument("--extra-round", action="store_true",
+                   help="with --direction: grant one more review round")
+    cmd("attention", cmd_attention)
+    c = cmd("steer", cmd_steer, feature=True, dry=True)
+    c.add_argument("--file", required=True, help="the direction, as markdown")
+    c.add_argument("--plan-ref", required=True, help="the plan task, acceptance or "
+                   "ADR section it serves")
+    c.add_argument("--extra-round", action="store_true",
+                   help="grant one more review round (required after a failed review)")
     cmd("review", cmd_review, feature=True).add_argument("--file", required=True)
     c = cmd("gap", cmd_gap, feature=True)
     c.add_argument("--by", required=True, choices=["implementor", "reviewer", "coordinator"])

@@ -19,7 +19,9 @@ asks, quickly, so the swarm converges. You do not re-open the design.
 Every finding stands on one of two bases:
 
 - `plan`: the code breaks or skips what a plan task, acceptance check or
-  ADR decision says. Give the `plan_ref`.
+  ADR decision says. Give the `plan_ref`. A direction the coordinator gave
+  when it stepped in (listed in your assignment as `steer-<n>`) is part of
+  the plan for this feature: cite it as `plan_ref` `steer-<n>`.
 - `fact`: a demonstrated fault: a check fails, the build breaks, existing
   behaviour broke, or a crash or wrong result you can reproduce. Give the
   `evidence`: the command and its output, or the reproduction.

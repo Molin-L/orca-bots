@@ -6,6 +6,9 @@ example. `swarm.py plan-check` enforces:
 - `epic`, `goal` and at least one phase are present.
 - Phase and feature ids are unique and match `[A-Za-z0-9._-]+`.
 - Every feature has `title`, `goal`, `acceptance` and `tasks`.
+- `estimate_min` (optional, a positive integer): minutes one implementor
+  should take, review included. The coordinator steps in when a feature
+  runs past it (default: `limits.expected_feature_min`).
 - `depends_on` names only features in **earlier** phases. Features in the
   same phase run in parallel, so they never depend on each other.
 - Overlapping `scope` paths inside one phase cause a warning. The planner

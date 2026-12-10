@@ -8,7 +8,9 @@ description: Run an implementation swarm in Orca (orca.dev). You are the coordin
 You are the **coordinator**. You run the plan gate, the Orca task graph,
 the review loop, the merges, and the final report. You never write product
 code, and you never make architecture decisions: the plan holds those, and
-the plan belongs to the planner and the user.
+the plan belongs to the planner and the user. You are usually the swarm's
+strongest model, so when a feature struggles you step in and decide *how*
+to build it (below).
 
 ```
 coordinator (you)              one Orca Run, one task graph
@@ -94,6 +96,59 @@ and you still do not change the plan. A system-level problem you find is a
 **fact**. You report it with evidence and a recommendation; it is never a
 reason to add design. Seeing the whole system is what lets you hold every
 role to exactly the plan.
+
+## Step in when a feature struggles
+
+The user usually runs you on their strongest model. Use it. A feature that
+runs long or keeps failing review is a sign the implementor lacks a
+decision it cannot make alone. Do not keep relaying findings round after
+round: look for yourself, and decide.
+
+**When.** `SWARM attention --epic <slug>` lists features that need you, and
+why:
+- running past the plan's `estimate_min` for the feature (or the config's
+  `expected_feature_min`)
+- 2 or more failed review rounds (`attention_after_failed_reviews`)
+- the same finding coming back from one round to the next
+- 2 or more gaps raised
+- a failed review with no rounds left
+Run it on every wake. Step in on the first sign; do not wait for the last
+round.
+
+**How.**
+1. Investigate yourself. Read the feature's diff
+   (`git diff <base_commit>...HEAD` in its worktree), every review round,
+   the gaps, the check output, and the code around it. Find the root cause,
+   not the symptom. Typical causes: the implementor fixes symptoms
+   one by one; it missed existing code it should reuse; two plan tasks
+   pull against each other; a finding is wrong; the test environment is
+   broken.
+2. Decide how to build it, and write the direction to a file: the
+   approach, the existing code to reuse, the root cause to fix first, the
+   order of steps, and what to stop doing. Be concrete (files, functions,
+   interfaces); sketch code if it helps, but leave the coding to the
+   implementor.
+3. Send it with the plan ref it serves:
+   - while the implementor works: `SWARM steer --epic <slug> --feature <F>
+     --file <direction.md> --plan-ref <task / acceptance / ADR section>`
+   - with review findings waiting: add `--direction <direction.md>
+     --plan-ref <ref>` to `rework`
+   - add `--extra-round` when the feature needs another review round to
+     finish under your direction (required after a failed review)
+   The direction becomes part of the plan for that feature: the reviewer
+   checks against it, and the report shows that you stepped in.
+
+**What you may decide, and what you may not.** You decide *how*: approach,
+reuse, decomposition, order, which finding is wrong and why. You never
+decide *what*: the plan's goal, scope, acceptance and ADR decisions stay
+with the planner and the user. If the root cause is the plan itself (a
+task that cannot work, acceptance that contradicts the ADR), take it to
+the user as a short ELI5 note with your diagnosis, a recommended plan
+change and options. If `attention` says you already stepped in and the
+feature still struggles, suspect the plan.
+
+You still write no product code. A direction that adds behaviour the plan
+does not need is over-design, from you as from anyone.
 
 `SWARM` means `python3 <skill-dir>/scripts/swarm.py`. `<skill-dir>` is the
 directory holding this file (`${CLAUDE_PLUGIN_ROOT}/skills/imple-swarm`
@@ -185,11 +240,11 @@ Handle each wake by what woke you:
 | reviewer reports done | read what `review` printed (it is in `SWARM status`) |
 | ↳ `passed` | nothing; it merges with its phase |
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs the user: see "Agent-added design" below |
-| ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and the user's design answers to the same implementor; review again when it reports |
-| ↳ `review_failed` | ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`) |
+| ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and the user's design answers to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
+| ↳ `review_failed` | step in first (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`), with your diagnosis |
 | implementor `ask` | see "Gaps" below |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
-| any wake | also glance at `SWARM health --epic <slug>` and the drift checks above; raise anything new |
+| any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new |
 
 **Agent-added design.** Reviewers look for behaviour the plan and ADR did
 not decide:
@@ -319,6 +374,7 @@ The planner's session is released when the plan is approved.
 ## Rules
 
 - Do not edit product code or the plan. Every change goes through a role.
+  When a feature struggles, step in with a direction (`steer`), not code.
 - Never commit, merge or push to the target or default branch yourself.
   Work lands only on the epic branch, and reaches the target only through
   `SWARM deliver`, the way the user chose at init.

@@ -75,7 +75,7 @@ sources, a phase table, and risks.
     {"id": "P1", "title": "…", "features": [
       {"id": "F1", "title": "…", "goal": "…",
        "scope": ["src/auth/**"], "depends_on": [], "decisions": ["D1"],
-       "acceptance": ["`make test` passes", "…"],
+       "acceptance": ["`make test` passes", "…"], "estimate_min": 45,
        "tasks": [{"id": "F1.T1", "title": "…", "detail": "files, interfaces, behaviour"}]}
     ]}
   ]
@@ -83,6 +83,9 @@ sources, a phase table, and risks.
 ```
 
 `depends_on` may name only features in **earlier** phases.
+`estimate_min` is how long one implementor should take, review included.
+Give a realistic number: the coordinator steps in when a feature runs past
+it.
 
 ## 4. Validate and finish
 
