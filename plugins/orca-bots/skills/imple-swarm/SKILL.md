@@ -239,15 +239,22 @@ Handle each wake by what woke you:
 
 | Wake | Action |
 |---|---|
-| implementor reports done | `SWARM launch reviewer --epic <slug> --feature <F>` |
+| implementor reports done | `SWARM launch reviewer --epic <slug> --feature <F>`. It refuses when nothing was committed since the last round: check that the implementor committed, or, if it disputes a finding, add `--again --spec-file <its argument>` |
 | reviewer reports done | read what `review` printed (it is in `SWARM status`) |
 | ↳ `passed` | nothing; it merges with its phase |
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs the user: see "Agent-added design" below |
 | ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and the user's design answers to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
 | ↳ `review_failed` | step in first (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`), with your diagnosis |
 | implementor `ask` | a clarification or fact: see "Gaps" below. **Advice** ("Advice: …", stuck on how to build it): step in (above) and answer with `SWARM steer … --reply-to <message id>` |
-| escalation / worker lost | follow the `orchestration` skill; never retry on silence alone |
+| escalation / worker lost | follow the `orchestration` skill; never retry on silence alone. Replace a reviewer that is really lost with `SWARM launch reviewer … --again` |
 | any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new |
+
+**One reviewer, one round.** Each `launch reviewer` opens one round, and
+`review` records it once; it refuses anything a reviewer sends after that.
+Never message a reviewer to look again: a new round is a new launch, and it
+checks the fixes instead of reviewing everything over. You do not release
+reviewers by hand: `attention`, `rework` and the next `launch reviewer`
+close each one whose round is recorded, as soon as it has reported done.
 
 **Agent-added design.** Reviewers look for behaviour the plan and ADR did
 not decide:

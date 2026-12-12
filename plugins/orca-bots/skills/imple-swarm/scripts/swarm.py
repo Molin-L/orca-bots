@@ -16,13 +16,17 @@ drives this; roles call `gap` and `review`. Subcommands:
   approve --epic SLUG           resolve the gate, build the task graph from the plan
   ready --epic SLUG             features whose implement task is ready
   launch ROLE --epic SLUG ...   start planner | implementor | reviewer
+                                (reviewer --again: replace a lost reviewer, or
+                                review the same commit once more)
   rework --epic --feature       send the last review's findings to the implementor
                                 (--drop N --why: strike an over-design finding;
                                 --direction FILE: add the coordinator's direction)
-  attention --epic SLUG         features running long or failing repeatedly
+  attention --epic SLUG         features running long or failing repeatedly; also
+                                releases reviewers whose round is recorded
   steer --epic --feature --file the coordinator's direction to a struggling
                                 implementor (how to build it, within the plan)
-  review --epic --feature       record one review round (reviewer calls this)
+  review --epic --feature       record one review round (reviewer calls this;
+                                each launched round is recorded exactly once)
   gap --epic --feature ...      record a plan-vs-environment gap
   designs --epic [--pending]    agent-added designs the reviewers found
   design --epic --feature --id  record the user's keep | change | remove answer
@@ -1041,10 +1045,22 @@ def cmd_launch(a):
         return
 
     # reviewer
-    if f.get("state") not in ("implementing", "rework"):
+    relaunch = f.get("state") == "reviewing" and a.again
+    if f.get("state") == "reviewing" and not a.again:
+        die(f"{a.feature} already has a reviewer on round {f.get('review_round')}; wait "
+            "for it. If that worker is lost, replace it with --again")
+    if f.get("state") not in ("implementing", "rework") and not relaunch:
         die(f"{a.feature} is {f.get('state')}; a review follows an implementor "
             "report (implementing or rework)")
-    rnd = len(reviews_of(a.epic, a.feature)) + 1
+    done = reviews_of(a.epic, a.feature)
+    rnd = len(done) + 1
+    last_head = done[-1].get("head") if done else None
+    head = git("rev-parse", "HEAD", cwd=f["worktree"]) or None
+    if last_head and head == last_head and not a.again:
+        die(f"{a.feature} has no commit since review round {rnd - 1} ({last_head[:8]}); "
+            "another round would judge the same code. Check that the implementor "
+            "committed. If it disputes a finding instead, put its argument in a file "
+            "and launch with --again --spec-file FILE")
     maxr = max_rounds(f)
     if rnd > maxr:
         die(f"{a.feature} already used {maxr} review rounds")
@@ -1062,6 +1078,9 @@ def cmd_launch(a):
                   f"base commit `{f['base_commit']}`\n\n"
                   f"Review `git diff {f['base_commit']}...HEAD` in that worktree.\n\n"
                   f"Earlier rounds:\n{prior}\n\n"
+                  + (f"Changes since round {rnd - 1}: `git diff {last_head}..HEAD`. "
+                     "Follow \"Round 2 and later\" in your role.\n\n"
+                     if last_head else "") +
                   f"Agent-added designs already recorded (refer to them by id; do not "
                   f"report them again as new):\n{known_txt}\n\n"
                   f"The implementor's declared designs: `{declared}`"
@@ -1069,7 +1088,13 @@ def cmd_launch(a):
                   f"{steers_text(a.epic, a.feature)}"
                   f"\n\n{extra}")
     brief = write_brief(a.epic, f"review-{a.feature}-r{rnd}",
-                        render("reviewer", a.epic, a.feature, assignment))
+                        render("reviewer", a.epic, a.feature, assignment)
+                        .replace("{{ROUND}}", str(rnd)))
+    if relaunch:  # fence the lost one, so only one reviewer works on this round
+        for l in launches_for(a.epic, f"{a.epic}/{a.feature}: review {rnd}")[-1:]:
+            orca(["orchestration", "worker-stop", "--dispatch", l["dispatch"]],
+                 a.dry_run, allow_fail=True)
+    release_reviewers(a.epic, a.feature, a.dry_run)
     out = start_role("reviewer", a.epic, f"{a.epic}/{a.feature}: review {rnd}",
                      f"path:{f['worktree']}", a.dry_run, spec_file=brief,
                      parent=f.get("task"))
@@ -1189,6 +1214,16 @@ def record_designs(epic, feature, items, rnd):
 
 def cmd_review(a):
     fd = fdir(a.epic, a.feature)
+    f = load_feature(a.epic, a.feature)
+    rnd = len(reviews_of(a.epic, a.feature)) + 1
+    # One launched round is recorded once. Anything else is a reviewer that kept
+    # going: it would use up a round, or overturn a verdict already acted on.
+    if f.get("state") != "reviewing" or (a.round and a.round != rnd):
+        die(f"not recorded: {f'round {a.round} of ' if a.round else ''}{a.feature} is not "
+            f"open for review (the feature is {f.get('state')}, {rnd - 1} round(s) "
+            "recorded). If you already recorded your review, your work is finished: "
+            "send worker_done if you have not, and stop. A later round gets a new "
+            "reviewer")
     rec = read_json(a.file)
     errs = []
     if rec.get("verdict") not in VERDICTS:
@@ -1208,8 +1243,6 @@ def cmd_review(a):
         errs += check_designs(rec["agent_designs"], load_designs(a.epic, a.feature))
     if errs:
         die("; ".join(errs))
-    f = load_feature(a.epic, a.feature)
-    rnd = len(reviews_of(a.epic, a.feature)) + 1
     maxr = max_rounds(f)
     if rnd > maxr:
         die(f"{a.feature} already has {maxr} review rounds")
@@ -1236,7 +1269,8 @@ def cmd_review(a):
             nxt = ("ask the user about the pending decisions first, so the rework "
                    "carries their answers; then " + nxt)
     save_feature(a.epic, a.feature, state=state)
-    print(f"round {rnd}/{maxr}: {rec['verdict']} -> {state}. next: {nxt}")
+    print(f"round {rnd}/{maxr}: {rec['verdict']} -> {state}. coordinator next: {nxt}")
+    print("reviewer: round recorded. Send worker_done now, then stop; do not review again")
 
 
 def cmd_designs(a):
@@ -1365,6 +1399,7 @@ def cmd_rework(a):
         for y in redo:
             y["sent"] = now()
         save_designs(a.epic, a.feature, items)
+    release_reviewers(a.epic, a.feature, a.dry_run)
     print(f"sent {len(last.get('findings') or [])} finding(s) to dispatch "
           f"{f['implementor']}")
 
@@ -1506,6 +1541,7 @@ def cmd_attention(a):
     for ph in plan["phases"]:
         for pf in ph["features"]:
             st = load_feature(a.epic, pf["id"])
+            release_reviewers(a.epic, pf["id"], False)
             why = attention_reasons(a.epic, pf, st)
             if why:
                 hits += 1
@@ -1947,6 +1983,32 @@ def release(launch, dry):
     return dry or res.get("ok", False)
 
 
+def release_reviewers(epic, fid, dry):
+    """Close reviewer sessions whose round is recorded, so a finished reviewer
+    cannot start another. One that has not reported to Orca yet (worker_done) is
+    left alone until the next call: closing it early would look like a lost
+    worker. Each release is logged, so Orca is asked about a session only once."""
+    st = load_feature(epic, fid)
+    if st.get("cleaned"):
+        return
+    log = state_dir(epic) / "releases.jsonl"
+    gone = {x["dispatch"] for x in load_jsonl(log)}
+    recorded = len(reviews_of(epic, fid))
+    for l in launches_for(epic, f"{epic}/{fid}: review "):
+        if l["dispatch"] in gone or int(l["title"].rsplit(" ", 1)[1]) > recorded:
+            continue
+        if dry:
+            continue
+        w = orca(["orchestration", "worker-show", "--dispatch", l["dispatch"]],
+                 allow_fail=True)
+        if find_key(w, "stage") != "settled":
+            continue
+        if release(l, dry):
+            with open(log, "a") as fh:
+                fh.write(json.dumps({"at": now(), "dispatch": l["dispatch"],
+                                     "title": l["title"]}) + "\n")
+
+
 def cleanup_feature(epic, fid, dry, force=False):
     """Release the feature's sessions, then remove its worktree with the
     repo's archive hooks (which tear down a per-workspace dev container or VM)
@@ -2195,6 +2257,9 @@ def main():
     c.add_argument("role", choices=ROLES)
     c.add_argument("--feature")
     c.add_argument("--spec-file", help="planner: the request; others: extra notes")
+    c.add_argument("--again", action="store_true",
+                   help="reviewer: replace a lost reviewer, or review again although "
+                        "nothing was committed since the last round")
     c = cmd("rework", cmd_rework, feature=True, dry=True)
     c.add_argument("--drop", type=int, action="append", default=[],
                    help="1-based number of a finding that asks for more than the "
@@ -2215,7 +2280,10 @@ def main():
                    help="grant one more review round (required after a failed review)")
     c.add_argument("--reply-to", help="the message id of the implementor's `ask` this "
                    "answers (it is woken with the direction)")
-    cmd("review", cmd_review, feature=True).add_argument("--file", required=True)
+    c = cmd("review", cmd_review, feature=True)
+    c.add_argument("--file", required=True)
+    c.add_argument("--round", type=int, help="the round you were launched for; any "
+                   "other round is refused")
     c = cmd("gap", cmd_gap, feature=True)
     c.add_argument("--by", required=True, choices=["implementor", "reviewer", "coordinator"])
     c.add_argument("--plan-ref", required=True)
