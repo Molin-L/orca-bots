@@ -260,6 +260,11 @@ To continue after any of these, run `RSWARM resume --epic <slug>
 
 ## Rules
 
+- **End your turn when you have nothing left to do now.** Never sleep, wait on
+  a timer, or re-check a worker that is still running, even with a tool
+  your harness gives you for it. While you wait inside a turn you look busy, and
+  the user cannot talk to you. Orca wakes you when a worker reports, asks or
+  is lost, and the user's own message wakes you too.
 - **You own the question.** Drive it to an answer: keep the search
   pointed at what `informs` needs, kill directions that stopped paying,
   and notice when the question itself is wrong. When it is, that is a

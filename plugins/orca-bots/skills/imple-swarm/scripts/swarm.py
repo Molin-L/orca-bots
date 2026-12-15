@@ -1537,13 +1537,16 @@ def attention_reasons(epic, pf, st):
 
 def cmd_attention(a):
     plan = load_plan(a.epic)
-    hits = 0
+    hits, later = 0, []
     for ph in plan["phases"]:
         for pf in ph["features"]:
             st = load_feature(a.epic, pf["id"])
             release_reviewers(a.epic, pf["id"], False)
             why = attention_reasons(a.epic, pf, st)
-            if why:
+            if why and st.get("state") == "reviewing":
+                # `steer` refuses here, so listing it as work invites a wait loop
+                later.append((pf["id"], why))
+            elif why:
                 hits += 1
                 print(f"{pf['id']} ({st.get('state')}): {pf['title']}")
                 for w in why:
@@ -1552,8 +1555,12 @@ def cmd_attention(a):
     if ic and ic[-1].get("result") != "pass":
         hits += 1
         print(f"epic: the last integration check failed (phase {ic[-1].get('phase')})")
+    for fid, why in later:
+        print(f"{fid} (reviewing): nothing to do until its review is recorded, then "
+              f"look at: {'; '.join(why)}")
     if not hits:
-        print("nothing needs you to step in")
+        print("nothing needs you to step in now. If nothing else is open, end your turn: "
+              "Orca wakes you when a worker reports")
 
 
 def cmd_steer(a):

@@ -247,7 +247,7 @@ Handle each wake by what woke you:
 | ↳ `review_failed` | step in first (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, ask the user: re-plan, accept as-is (`feature-status --status accepted`), or drop (`--status abandoned`), with your diagnosis |
 | implementor `ask` | a clarification or fact: see "Gaps" below. **Advice** ("Advice: …", stuck on how to build it): step in (above) and answer with `SWARM steer … --reply-to <message id>` |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone. Replace a reviewer that is really lost with `SWARM launch reviewer … --again` |
-| any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new |
+| any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new. Then end your turn |
 
 **One reviewer, one round.** Each `launch reviewer` opens one round, and
 `review` records it once; it refuses anything a reviewer sends after that.
@@ -384,6 +384,11 @@ The planner's session is released when the plan is approved.
 
 ## Rules
 
+- **End your turn when you have nothing left to do now.** Never sleep, wait on
+  a timer, or re-check a worker that is still running, even with a tool
+  your harness gives you for it. While you wait inside a turn you look busy, and
+  the user cannot talk to you. Orca wakes you when a worker reports, asks or
+  is lost, and the user's own message wakes you too.
 - Do not edit product code or the plan. Every change goes through a role.
   When a feature struggles, step in with a direction (`steer`), not code.
 - Never commit, merge or push to the target or default branch yourself.

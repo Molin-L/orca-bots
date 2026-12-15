@@ -213,6 +213,11 @@ better, say so in your recommendation, and still let the user choose.
 
 ## Rules
 
+- **End your turn when you have nothing left to do now.** Never sleep, wait on
+  a timer, or re-check a worker that is still running, even with a tool
+  your harness gives you for it. While you wait inside a turn you look busy, and
+  the user cannot talk to you. Orca wakes you when a worker reports, asks or
+  is lost, and the user's own message wakes you too.
 - The ADR is the single source of truth. Findings and answers only count
   once they are in it.
 - **Talk to the user ELI5 style** (explain like they are five). Every
