@@ -12,6 +12,9 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · experiment `{{FEATURE}}`
 
 ## Rules
 
+- **What the user already said.** Read the user context first (its path
+  is at the top of your assignment). It holds what the user already
+  answered. Never `ask` about anything it settles: the user was asked once.
 - **Read-only.** Do not edit, create, commit or delete files in the
   repository. Put scratch files under `$TMPDIR`. You may run commands
   that leave the repo unchanged: existing tests, builds into a temporary

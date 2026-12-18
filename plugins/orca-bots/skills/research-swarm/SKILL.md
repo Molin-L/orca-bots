@@ -82,7 +82,15 @@ multiline text to files; never use heredocs.
    This creates the branch `swarm/<slug>` in its own Orca worktree. The
    report is committed there, and plan-swarm and imple-swarm can continue
    on the same branch.
-3. **Write the scope** to a file and record it with
+3. **Write the user context.** `init` created `<state>/context.md`. Fill
+   it with everything the user has told you so far, including what they
+   said before the swarm started, earlier sessions and the docs they
+   pointed at: their need and intention, then one `- C<n>:` entry per
+   answer, constraint, preference or "don't care", quoted, then what they
+   ruled out. Workers do not see your conversation; this file is how they
+   learn what is already settled. `scope-approve` refuses
+   without it.
+4. **Write the scope** to a file and record it with
    `RSWARM scope --epic <slug> --file <file>`:
 
    ```json
@@ -110,7 +118,7 @@ multiline text to files; never use heredocs.
      most it could explain or gain if fully true, as a number), the `basis`
      it comes from, and `pursue` or `prune`. A hypothesis whose ceiling
      cannot matter for `informs` is pruned before it costs anything.
-4. Show the user the scope, ELI5, and ask with options: **Approve scope
+5. Show the user the scope, ELI5, and ask with options: **Approve scope
    (Recommended)**, **Change it** (notes under "Other"), **Cancel**. On
    approve, run `RSWARM scope-approve --epic <slug>`.
 
@@ -174,7 +182,8 @@ enforce them:
    launches every worker in parallel. End your turn.
 2. Workers report with `result`. Check `RSWARM wave-status --epic <slug>`
    and `RSWARM attention --epic <slug>`; step in on what it lists (above).
-   A worker that hits a wall asks you (Orca `ask`). Answer within the
+   A worker that hits a wall asks you (Orca `ask`). If `context.md`
+   answers it, reply with the entry. Answer within the
    experiment's design, or tell it to stop and report `blocked`. Never let
    it redesign the experiment.
 3. When all have reported, **analyse** (method.md, "Analyse"). Then write
@@ -260,6 +269,9 @@ To continue after any of these, run `RSWARM resume --epic <slug>
 
 ## Rules
 
+- **Never ask the user something they already answered.** Check
+  `context.md` first, every time. Add each new answer to it as a `C<n>`
+  entry, so later workers see it too.
 - **End your turn when you have nothing left to do now.** Never sleep, wait on
   a timer, or re-check a worker that is still running, even with a tool
   your harness gives you for it. While you wait inside a turn you look busy, and

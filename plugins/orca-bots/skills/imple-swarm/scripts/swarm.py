@@ -593,6 +593,49 @@ def create_epic_worktree(a, dl):
     return path
 
 
+# ---------------------------------------------------------------- user context
+# What the user already said, so no worker asks it again. One file per run;
+# a run started from another swarm's run inherits that run's file.
+
+CONTEXT_TEMPLATE = Path(__file__).resolve().parent.parent / "references" / "context-template.md"
+
+
+def context_path(epic):
+    return state_dir(epic) / "context.md"
+
+
+def ensure_context(epic, title, inherit=None):
+    p = context_path(epic)
+    if p.exists():
+        return p
+    if inherit and Path(inherit).exists():
+        p.write_text(Path(inherit).read_text().rstrip() + f"\n\nCarried over to `{epic}`. "
+                     "Add what the user says in this run below, numbering on.\n")
+    else:
+        p.write_text(CONTEXT_TEMPLATE.read_text().replace("{{TITLE}}", title or epic)
+                     .replace("{{EPIC}}", epic))
+    return p
+
+
+def require_context(epic, before):
+    p = context_path(epic)
+    t = p.read_text() if p.exists() else ""
+    if '- C1: "…"' in t or not re.search(r"^- C\d+:", t, re.M):
+        die(f"write the user context first: {p} needs the user's need, and every "
+            "answer, constraint and preference they already gave, as `- C<n>:` "
+            f"entries, before {before}. Workers read it so they do not ask again")
+
+
+def context_lines(epic, also="the plan and ADR"):
+    p = context_path(epic)
+    if not p.exists():  # runs started before the context file existed
+        return ""
+    return (f"User context: `{p}`. **Read it first**, with {also}. Whatever "
+            "they settle is settled: do not ask about it again, and do not raise "
+            "it as an open question. If what you find contradicts a settled "
+            "entry, report that with evidence and cite the entry (`C<n>`).\n\n")
+
+
 def cmd_init(a):
     d = state_dir(a.epic, must_exist=False)
     if (d / "epic.json").exists():
@@ -638,6 +681,11 @@ def cmd_init(a):
     })
     for sub in ("features", "briefs"):
         (d / sub).mkdir(parents=True, exist_ok=True)
+    ctx = ensure_context(a.epic, a.title, pe and PLAN_SWARM_STATE / a.from_plan_swarm
+                         / "context.md")
+    print(f"user context: {ctx}"
+          + (" (carried over from plan-swarm)" if pe and "Carried over" in ctx.read_text()
+             else " (fill it in before the first worker starts)"), file=sys.stderr)
     if plan is not None:
         write_json(d / "plan.json", plan)
         md = Path(a.plan).with_suffix(".md")
@@ -775,7 +823,11 @@ def render(role, epic, feature, assignment):
     return f"{tmpl.rstrip()}\n\n---\n\n# Your assignment\n\n{assignment.strip()}\n"
 
 
-def feature_assignment(plan, fid):
+def feature_assignment(plan, fid, epic):
+    return context_lines(epic) + _feature_assignment(plan, fid)
+
+
+def _feature_assignment(plan, fid):
     _, ph, f = plan_feature(plan, fid)
     decisions = [d for d in plan.get("decisions", []) if d.get("id") in (f.get("decisions") or [])]
     return (f"Feature `{fid}` (phase `{ph.get('id')}`) of epic `{plan.get('epic')}`.\n\n"
@@ -811,6 +863,7 @@ def cmd_gate(a):
     d = state_dir(a.epic)
     if (d / "tasks.json").exists():
         die(f"gate already exists ({d / 'tasks.json'})")
+    require_context(a.epic, "the plan gate")
     epic = read_json(d / "epic.json")
     errors, _, _ = check_plan(load_plan(a.epic))
     if errors:
@@ -853,7 +906,7 @@ def cmd_approve(a):
         for f in ph["features"]:
             tasks["implement"][f["id"]] = _task(
                 a, epic,
-                render("implementor", a.epic, f["id"], feature_assignment(plan, f["id"])),
+                render("implementor", a.epic, f["id"], feature_assignment(plan, f["id"], a.epic)),
                 f"{a.epic}/{f['id']}: implement {f['title']}", [prev])
         prev = tasks["merge"][ph["id"]] = _task(
             a, epic, f"Coordinator checkpoint: phase `{ph['id']}` is reviewed and "
@@ -1004,7 +1057,9 @@ def cmd_launch(a):
     if a.role == "planner":
         if not a.spec_file:
             die("planner needs --spec-file with the user's request")
-        brief = write_brief(a.epic, "planner", render("planner", a.epic, None, extra))
+        require_context(a.epic, "the planner starts")
+        brief = write_brief(a.epic, "planner", render(
+            "planner", a.epic, None, context_lines(a.epic, "the repo's ADRs and docs") + extra))
         out = start_role("planner", a.epic, f"{a.epic}: plan",
                          f"path:{epic['workspace']}", a.dry_run,
                          spec_file=brief)
@@ -1072,7 +1127,7 @@ def cmd_launch(a):
     declared = fdir(a.epic, a.feature) / "declared-designs.json"
     prior = "\n".join(f"- {p}" for p in sorted(
         str(x) for x in fdir(a.epic, a.feature).glob("review-[0-9]*.json"))) or "- none"
-    assignment = (feature_assignment(plan, a.feature) +
+    assignment = (feature_assignment(plan, a.feature, a.epic) +
                   f"\nReview round **{rnd} of {maxr}**.\n\n"
                   f"Worktree: `{f['worktree']}` · branch `{f['branch']}` · "
                   f"base commit `{f['base_commit']}`\n\n"
@@ -1206,6 +1261,7 @@ def record_designs(epic, feature, items, rnd):
             "declared": bool(x.get("declared")),
             "states": x.get("states"), "transitions": x.get("transitions"),
             "question": x.get("question"), "options": x.get("options"),
+            "settled_by": x.get("settled_by"),
             "status": "pending" if x["class"] == "decision" else "noted"}
         new.append(did)
     save_designs(epic, feature, known)
@@ -1290,7 +1346,10 @@ def cmd_designs(a):
                 if x.get("transitions"):
                     for y in x["transitions"]:
                         print(f"    {y['from']} --{y['on']}--> {y['to']}")
-                if x["status"] == "pending" and x.get("question"):
+                if x["status"] == "pending" and x.get("settled_by"):
+                    print(f"    settled by the user context: {x['settled_by']} (record it "
+                          "with `design`, do not ask)")
+                elif x["status"] == "pending" and x.get("question"):
                     print(f"    ask: {x['question']}  options: "
                           f"{', '.join(x.get('options') or DESIGN_ANSWERS)}")
                 if x.get("answer"):

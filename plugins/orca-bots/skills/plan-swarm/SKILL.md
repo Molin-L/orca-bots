@@ -103,6 +103,7 @@ validator. Write multiline text to files; never use heredocs.
    answer, constraint, preference or "don't care", quoted, then what they
    ruled out. Workers do not see your conversation; this file is how they
    learn what is already settled. `approve-draft` refuses without it.
+   A run started from research-swarm inherits that run's file: add to it.
 5. **Write the draft yourself.** Read only enough of the code to draft
    sensibly; deep checking is the explorers' job.
    - Put the need and the intention in the user's own words.

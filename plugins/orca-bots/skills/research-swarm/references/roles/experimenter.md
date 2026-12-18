@@ -13,6 +13,9 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · experiment `{{FEATURE}}`
 
 ## Rules
 
+- **What the user already said.** Read the user context first (its path
+  is at the top of your assignment). It holds what the user already
+  answered. Never `ask` about anything it settles: the user was asked once.
 - **Your worktree only.** Write, build and run anything inside the
   worktree named in your assignment. You may commit there. Never push,
   never merge, never switch branches, and never touch another worktree or

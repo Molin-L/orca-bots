@@ -76,6 +76,10 @@ worktree:
    - **Unstated choices**: timeouts, limits, ordering, caching,
      concurrency, the shape of persisted or wire data.
 
+   If the user context (path in your assignment) already settles a
+   `decision`, cite the entry in `"settled_by": "C<n>"`, so the
+   coordinator records it without asking the user again.
+
    Compare each one against the implementor's declared designs (the path
    is in your assignment), and set `declared` accordingly.
 

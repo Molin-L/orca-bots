@@ -191,15 +191,27 @@ heredocs.
    their request matches one, initialise with it:
    `SWARM init --epic <slug> --title "<title>" --from-plan-swarm <slug>`.
    It inherits plan-swarm's epic branch, worktree and delivery decision,
-   so do not ask about delivery again. Then skip steps 2–4 and go to section 2. The user still approves the
+   so do not ask about delivery again, and its user context (`context.md`)
+   carries over: add to it what the user said since. Then skip steps 2–4 and go to section 2. The user still approves the
    plan at the gate, and every implementor and reviewer brief points at
    the ADR.
-2. Write the user's request (plus any links or docs they gave) to a file,
-   then run `SWARM launch planner --epic <slug> --spec-file <file>`. End
+2. **Write the user context.** `init` created `<state>/context.md`. Fill
+   it with everything the user has told you so far, including what they
+   said before the swarm started, earlier sessions and the docs they
+   pointed at: their need and intention, then one `- C<n>:` entry per
+   answer, constraint, preference or "don't care", quoted, then what they
+   ruled out. The planner, implementors and reviewers do not see your conversation; this file is how they
+   learn what is already settled. `launch planner` and `gate`
+   refuse without it.
+   Then write the user's request (plus any links or docs they gave) to a
+   file, and run `SWARM launch planner --epic <slug> --spec-file <file>`. End
    your turn.
-3. The planner's questions reach you as Orca mail. Relay each one to the
-   user **word for word**, with its options. Then `reply` with the user's
-   answer, word for word. Never answer a planner question yourself.
+3. The planner's questions reach you as Orca mail. If `context.md`
+   already answers one, do not ask the user: `reply` with the entry, quoted
+   (`C<n>: "…"`). Relay each other one to the user **word for word**, with
+   its options. Then `reply` with the user's answer, word for word, and add
+   it to `context.md`. Never answer a planner question from your own
+   judgement.
 4. When the planner reports done, run `SWARM plan-check --epic <slug>`.
 
 ## 2. Gate: plan approval
@@ -273,7 +285,10 @@ one the user should make; *supplements* only fill in detail. A decision
 must name the plan task or ADR section that needed it.
 `SWARM designs --epic <slug> --pending` lists the open decisions.
 
-- Ask the user about each **decision as soon as its review lands**, one
+- If `context.md` already settles a decision (the reviewer cites it in
+  `settled_by`, or you find the entry), do not ask: record it with
+  `design … --answer keep|change|remove --note "C<n>: <quote>"`.
+- Ask the user about each other **decision as soon as its review lands**, one
   question per design, with options. Give what it does, where it is, the
   states and transitions of a state machine, why the reviewer thinks the
   user should decide, and the reviewer's suggested question.
@@ -300,6 +315,7 @@ request (stuck on how) is not a gap: step in (above). Anything else it asks
 (a design idea, an extra case, an option) gets "Out of scope: build what
 the plan says", and never reaches the user.
 
+- If `context.md` answers it, reply with the entry, quoted.
 - If the plan or its decisions already answer it, reply with the
   reference.
 - If it is an implementation detail inside the feature's scope, reply with
@@ -384,6 +400,9 @@ The planner's session is released when the plan is approved.
 
 ## Rules
 
+- **Never ask the user something they already answered.** Check
+  `context.md` first, every time. Add each new answer to it as a `C<n>`
+  entry, so later workers see it too.
 - **End your turn when you have nothing left to do now.** Never sleep, wait on
   a timer, or re-check a worker that is still running, even with a tool
   your harness gives you for it. While you wait inside a turn you look busy, and

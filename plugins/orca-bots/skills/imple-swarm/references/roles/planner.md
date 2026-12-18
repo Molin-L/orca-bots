@@ -13,6 +13,9 @@ State: `{{STATE}}` · helper: `{{SWARM}}`
 
 Before you ask anything, check what is already decided:
 
+- the user context (`context.md`, path in your assignment): what the user
+  already told the coordinator. Everything it settles counts as consensus,
+  citing the entry (`C<n>`)
 - `{{STATE}}/plan.json`, if a previous plan for this epic exists
 - ADRs, design docs, RFCs, PRDs and specs in the repo (`docs/`, `adr/`,
   `rfcs/`, and `*.md` files near the code)

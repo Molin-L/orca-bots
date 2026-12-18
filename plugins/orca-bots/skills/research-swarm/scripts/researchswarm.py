@@ -221,6 +221,7 @@ def cmd_scope(a):
 
 def cmd_scope_approve(a):
     scope_of(a.epic)
+    sw.require_context(a.epic, "the scope is approved")
     update_epic(a.epic, phase="searching", scope_approved=now())
     print("scope approved; design wave 1 and run `wave`.")
 
@@ -315,7 +316,8 @@ def assignment(epic, w, x, worktree):
     s = scope_of(epic)
     h = load_h(epic)[x["hypothesis"]]
     prev = [str(p) for p in sorted((sw.state_dir(epic) / "waves").glob("*/analysis.json"))]
-    return (f"Wave **{w}**, experiment `{x['id']}` ({x['kind']}).\n\n"
+    return (sw.context_lines(epic, "the scope") +
+            f"Wave **{w}**, experiment `{x['id']}` ({x['kind']}).\n\n"
             f"Research question: {s['question']}\n\n"
             f"In scope: {'; '.join(s['in_scope'])}\n\n"
             f"Out of scope: {'; '.join(s['out_of_scope'])}\n\n"
@@ -884,7 +886,7 @@ def cmd_report_figures(a):
         f"`{report_html_path(e)}`.\n\n"
         "Data you can draw (source refs, `<result>:<path>`):\n" + "\n".join(avail) + "\n")
     brief = sw.write_brief(a.epic, "reporter", sw.render("reporter", a.epic, "report",
-                                                          assignment))
+                                                          sw.context_lines(a.epic, "the report") + assignment))
     out = sw.start_role("reporter", a.epic, f"{a.epic}/report: figures",
                         f"path:{e['workspace']}", a.dry_run, spec_file=brief)
     if not a.dry_run:

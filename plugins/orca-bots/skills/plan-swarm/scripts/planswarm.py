@@ -172,6 +172,7 @@ def cmd_init(a):
         "run": sw.extract_id(res, "run", a.dry_run, "<run-id>"),
         "config": sw.load_config()})
     (d / "briefs").mkdir(parents=True, exist_ok=True)
+    sw.ensure_context(a.epic, a.title, RESEARCH_STATE / a.from_research_swarm / "context.md")
     print(d)
     print(f"continuing on research branch {dl['epic_branch']} in {ws}; delivers to "
           f"{dl['target']} by {dl['method']}. Research report: {r.get('report')}")
@@ -179,18 +180,6 @@ def cmd_init(a):
 def cmd_doctor(a):
     print(f"ok   imple-swarm launcher {Path(sw.__file__).resolve()}")
     sw.cmd_doctor(a)
-
-
-def context_path(epic):
-    return sw.state_dir(epic) / "context.md"
-
-
-def context_lines(epic):
-    return (f"User context: `{context_path(epic)}`. **Read it first**, with the "
-            "ADR's Decision log. Whatever either one settles is settled: do not "
-            "raise it again as a question or an open decision. If the code "
-            "contradicts a settled entry, report that with evidence and cite the "
-            "entry (`C<n>` or the log row).\n\n")
 
 
 def cmd_adr_new(a):
@@ -213,21 +202,13 @@ def cmd_adr_new(a):
                     .replace("{{EPIC}}", a.epic))
     update_epic(a.epic, adr=str(path.relative_to(ws)), phase="drafting")
     print(path)
-    ctx = context_path(a.epic)
-    if not ctx.exists():
-        ctx.write_text((SKILL_DIR / "references" / "context-template.md").read_text()
-                       .replace("{{TITLE}}", a.title).replace("{{EPIC}}", a.epic))
+    ctx = sw.ensure_context(a.epic, a.title)
     print(f"{ctx} (fill in what the user already told you before `approve-draft`)")
 
 
 def cmd_approve_draft(a):
     e = epic_json(a.epic)
-    ctx = context_path(a.epic)
-    if not ctx.exists() or '- C1: "…"' in ctx.read_text() or not re.search(
-            r"^- C\d+:", ctx.read_text(), re.M):
-        die(f"write the user context first: {ctx} needs the user's need, and every "
-            "answer, constraint and preference they already gave, as `- C<n>:` "
-            "entries. Explorers and the challenger read it so they do not ask again")
+    sw.require_context(a.epic, "exploration starts")
     text = adr_path(a.epic).read_text()
     snap = sw.state_dir(a.epic) / "adr-r0.md"
     snap.write_text(text)
@@ -262,7 +243,7 @@ def explorer_assignment(epic, r, area):
             if int(p.parent.name) < r]
     return (f"Round **{r}**, area `{area['id']}`: {area['title']}\n\n"
             f"Workspace: `{e['workspace']}` (branch `{e['branch']}`)\n\n"
-            f"ADR under review: `{adr_path(epic)}`\n\n" + context_lines(epic)
+            f"ADR under review: `{adr_path(epic)}`\n\n" + sw.context_lines(epic, "the ADR's Decision log")
             + (f"Research report behind it: `{e['research']}`. Its findings were "
                "established with evidence; rely on them, and re-check one only if "
                "the code you read contradicts it.\n\n" if e.get("research") else "")
@@ -377,7 +358,7 @@ def cmd_challenge(a):
     if chall:
         die(f"round {r} already has a challenge report")
     assignment = (f"Round **{r}**.\n\nWorkspace: `{e['workspace']}`\n\n"
-                  f"ADR: `{adr_path(a.epic)}`\n\n" + context_lines(a.epic) +
+                  f"ADR: `{adr_path(a.epic)}`\n\n" + sw.context_lines(a.epic, "the ADR's Decision log") +
                   "This round's findings:\n"
                   + "\n".join(f"- {rd / f'findings-{ar}.json'}" for ar in areas)
                   + "\n\nEarlier challenge reports:\n"

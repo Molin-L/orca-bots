@@ -42,7 +42,9 @@ that plan a guess.
 
 You do not challenge the plan. You may raise only three things, through
 `ask`:
-- a **clarification**: a plan statement reads two ways. Quote it and give
+- a **clarification**: a plan statement reads two ways, and neither the
+  plan's decisions nor the user context (path in your assignment) settles
+  it. Quote it and give
   both readings.
 - a **fact**: the code or environment contradicts the plan (below). Give
   the paths and command output.
