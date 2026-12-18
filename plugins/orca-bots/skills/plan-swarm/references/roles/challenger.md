@@ -37,6 +37,16 @@ changes how you look, not what counts: every finding still needs its
 evidence, and you still decide nothing for the user. Then record your report
 as the message says; recording again replaces your earlier report.
 
+## What the user already settled
+
+Read the user context and the ADR's Decision log (paths in your assignment)
+before anything else. An answer there settles its question, even if the
+ADR text does not show it yet. Do not list it as an open decision: if the
+ADR does not reflect it, say so in your summary instead. Before you list
+any open decision, look for the closest entry and give it in
+`not_settled_by`, with why it does not answer the question; the helper
+refuses an open decision without it.
+
 ## What to check
 
 1. **Decision leakage.** Walk through the implementation in your head,
@@ -73,6 +83,7 @@ Write the report to `{{STATE}}/rounds/<round>/draft-challenge.json`:
     {"topic": "retry policy on 429", "where": "Decision §3",
      "why_open": "ADR says 'retry' but not how often or with what backoff",
      "options": ["no retry", "3× exponential from 200 ms", "honour Retry-After"],
+     "not_settled_by": "C4 says 'fail fast on 5xx' but says nothing about 429",
      "evidence": ["src/http/client.py:88 already parses Retry-After"]}
   ],
   "alternatives": [

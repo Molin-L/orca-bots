@@ -96,18 +96,26 @@ validator. Write multiline text to files; never use heredocs.
 
    This creates `docs/adr/NNNN-<slug>.md` from the template, or uses the
    repo's existing ADR folder if it has one.
-4. **Write the draft yourself.** Read only enough of the code to draft
+4. **Write the user context first.** `adr-new` created `<state>/context.md`.
+   Fill it with everything the user has told you so far, including in this
+   conversation before the swarm started, earlier sessions, and docs they
+   pointed at: their need and intention, then one `- C<n>:` entry per
+   answer, constraint, preference or "don't care", quoted, then what they
+   ruled out. Workers do not see your conversation; this file is how they
+   learn what is already settled. `approve-draft` refuses without it.
+5. **Write the draft yourself.** Read only enough of the code to draft
    sensibly; deep checking is the explorers' job.
    - Put the need and the intention in the user's own words.
    - Mark every statement nobody has checked as *(unverified)*.
    - List the options you see, fill in Decision as far as the user's
      intent allows, and put every unsettled choice under **Open
      questions**.
-5. **Clarify.** Ask the open questions, a few at a time, most
+6. **Clarify.** Ask the open questions that `context.md` does not already
+   answer, a few at a time, most
    consequential first. Give each one its options and your recommendation.
-   Record each answer word for word in the Decision log and update the
-   draft. Repeat until the user is happy with the draft.
-6. Ask the user to **approve the draft**, with options: **Approve draft
+   Record each answer word for word in the Decision log and as a new
+   `C<n>` entry in `context.md`, and update the draft. Repeat until the user is happy with the draft.
+7. Ask the user to **approve the draft**, with options: **Approve draft
    (Recommended)**, **Keep clarifying**, **Cancel**. When they approve, run
    `PSWARM approve-draft --epic <slug>`. From this point, explorers may
    start.
@@ -159,8 +167,13 @@ your answers' new assumptions.
      Implementation advice with evidence and trade-offs, and ask the user
      whether to adopt each one.
    - The challenger's open decisions go into Open questions.
-4. Ask the user this round's questions, record the answers, and update the
-   ADR. Then run `PSWARM close-round --epic <slug> --open-questions <n>`,
+4. **Filter, then ask.** Before asking anything, check it against
+   `context.md` and the Decision log. If they answer it, do not ask: fold
+   the answer in yourself and cite the entry. If a finding contradicts an
+   entry, tell the user what changed instead of asking the old question
+   again. Ask the user only what is left, record each answer in the
+   Decision log **and** as a new `C<n>` entry in `context.md`, and update
+   the ADR. Then run `PSWARM close-round --epic <slug> --open-questions <n>`,
    where `n` is the number of questions still unanswered. That closes the
    round's sessions and reports whether it **converged**: no new
    decision-level findings, a challenger verdict of `converged`, and no
@@ -218,6 +231,8 @@ better, say so in your recommendation, and still let the user choose.
   your harness gives you for it. While you wait inside a turn you look busy, and
   the user cannot talk to you. Orca wakes you when a worker reports, asks or
   is lost, and the user's own message wakes you too.
+- **Never ask the user something they already answered.** Check
+  `context.md` and the Decision log first, every time.
 - The ADR is the single source of truth. Findings and answers only count
   once they are in it.
 - **Talk to the user ELI5 style** (explain like they are five). Every
