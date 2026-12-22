@@ -21,14 +21,17 @@ Defaults written by `config init`:
 ```json
 {
   "defaults": {"harness": "claude", "model": "opus", "effort": "high",
-               "surface": "chat", "mode": "yolo", "extra_args": []},
+               "surface": "chat", "mode": "yolo", "start_args": []},
   "roles": {
-    "coordinator": {"harness": "claude", "model": "opus", "effort": "high"},
-    "planner":     {"harness": "claude", "model": "opus", "effort": "high"},
-    "implementor": {"harness": "claude", "model": "opus", "effort": "medium"},
-    "reviewer":    {"harness": "agy", "model": "gemini-4-neon", "effort": "high"}
+    "coordinator":    {"harness": "claude", "model": "opus", "effort": "high"},
+    "planner":        {"harness": "claude", "model": "opus", "effort": "high"},
+    "implementor":    {"harness": "claude", "model": "opus", "effort": "medium"},
+    "reviewer":       {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
+    "decision-maker": {"harness": "claude", "model": "opus", "effort": "high"},
+    "explorer":       {"harness": "claude", "model": "opus", "effort": "medium"}
   },
-  "limits": {"max_review_rounds": 3, "max_parallel_features": 4}
+  "limits": {"max_review_rounds": 3, "max_parallel_features": 4,
+             "max_decision_explorers": 4}
 }
 ```
 
@@ -141,11 +144,17 @@ The user may also set `accepted`, `abandoned` or `blocked`
 
 ```
 epic.json                    workspace, epic branch, base commit, Orca run, config snapshot
+work-items.json              attached GitLab project ID, epics, issues, and MRs (cached facts)
+context.md                   direct user statements and constraints (`C<n>`)
 plan.json / plan.md          the planner's plan
 plan.approved.json           the plan as approved
+planner/                     planner request.json, script-assembled prompt.md, explorers/
 tasks.json                   Orca task and gate ids
 briefs/                      every rendered brief, rework message, checkpoint spec
 launches.jsonl               every launch: role, harness, command, terminal, dispatch
+decisions/index.jsonl        summary index of every independent decision (`DEC-<n>`)
+decisions/DEC-N/             request.json, script-assembled prompt.md, decision.json, explorers/
+decisions.md                 full-context decision document (also committed to docs/decisions/<epic>.md)
 features/<F>/feature.json    state, worktree, branch, base commit, dispatch, harnesses, cleaned
 features/<F>/gaps.jsonl      plan-vs-environment gaps and their resolution
 features/<F>/review-N.json   one file per review round
