@@ -64,21 +64,23 @@ accepted while an assumption affects a decision.
 
 ## Open questions
 
-Questions for the user. Each one names the options and the coordinator's
-recommendation. A question is removed from this list once the user answers
-it, and the answer is recorded in the Decision log.
+Unsettled choices before or during a round. Each one names the options and
+the evidence. During autonomous rounds, `decision-maker` settles each open
+question into a tracked `DEC-<n>` record (with non-selected options and
+tradeoffs), moves the outcome into Decision and the Decision log, and
+removes it from this list.
 
 ## Decision log
 
-| Date | Question | Answer (user's words) | Effect on the ADR |
-|---|---|---|---|
+| Date | ID | Decided by | Question | Decision / Answer | Effect on the ADR |
+|---|---|---|---|---|---|
 
 ## Implementation advice
 
 Advice from exploration and the challenge reviews: ways to implement the
-decision that are simpler or fit the codebase better than the user's
-intention. Each item carries its evidence, its trade-offs, and whether the
-user adopted it.
+decision that are simpler or fit the codebase better than the initial
+intention. Each item carries its evidence, its trade-offs, and whether
+`decision-maker` (or the user in bulk review) adopted it.
 
 ## Implementation behaviours
 

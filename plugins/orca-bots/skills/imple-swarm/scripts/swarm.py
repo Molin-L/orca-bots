@@ -708,6 +708,7 @@ def cmd_init(a):
         "workspace": ws, "repo": repo, "branch": dl["epic_branch"],
         "base_commit": (git("rev-parse", "HEAD", cwd=ws) or dl["base_commit"]),
         "delivery": dl, "adr": (pe or {}).get("adr"),
+        "plan_decisions_doc": ((pe or {}).get("decisions_doc") or {}).get("path"),
         "run": extract_id(res, "run", a.dry_run, "<run-id>"),
         "config": load_config(),
         "plan_source": getattr(a, "from_plan_swarm", None) and
@@ -715,6 +716,17 @@ def cmd_init(a):
     })
     for sub in ("features", "briefs", "decisions"):
         (d / sub).mkdir(parents=True, exist_ok=True)
+    if pe:
+        src_dir = PLAN_SWARM_STATE / a.from_plan_swarm
+        src_wi = src_dir / "work-items.json"
+        if src_wi.exists() and not (d / "work-items.json").exists():
+            (d / "work-items.json").write_text(src_wi.read_text())
+            print("work items: carried over from plan-swarm", file=sys.stderr)
+        src_dec = src_dir / "decisions" / "index.jsonl"
+        if src_dec.exists() and src_dec.read_text().strip():
+            (d / "decisions" / "plan-history.jsonl").write_text(src_dec.read_text())
+            print("planning decisions: carried over to decisions/plan-history.jsonl",
+                  file=sys.stderr)
     ctx = ensure_context(a.epic, a.title, pe and PLAN_SWARM_STATE / a.from_plan_swarm
                          / "context.md")
     print(f"user context: {ctx}"

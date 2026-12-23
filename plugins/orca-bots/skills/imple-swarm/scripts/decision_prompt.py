@@ -46,12 +46,28 @@ def _load_jsonl(path):
 
 
 def render_decision_history_md(state_dir, exclude_id=None):
-    """Render prior recorded decisions as structured facts (no agent chatter)."""
-    idx = _load_jsonl(Path(state_dir) / "decisions" / "index.jsonl")
+    """Render prior recorded decisions as structured facts (no agent chatter),
+    including planning decisions carried over from plan-swarm if present."""
+    sd = Path(state_dir)
+    plan_hist = _load_jsonl(sd / "decisions" / "plan-history.jsonl")
+    idx = _load_jsonl(sd / "decisions" / "index.jsonl")
     prior = [d for d in idx if d.get("decision_id") != exclude_id]
-    if not prior:
+    if not plan_hist and not prior:
         return "_No prior decisions recorded for this epic yet._\n"
     lines = []
+    if plan_hist:
+        lines += ["### Prior Planning Decisions (carried over from plan-swarm)", ""]
+        for d in plan_hist:
+            by = d.get("decided_by", "decision-maker")
+            tag = " **[OVERRIDDEN BY USER]**" if by == "user" else ""
+            lines += [
+                f"- **{d.get('decision_id')} ({d.get('topic')})** [{d.get('kind')}]{tag}: "
+                f"selected `{d.get('chosen_option')}` — {d.get('decision')}",
+                f"  - Why/tradeoffs: {d.get('tradeoffs') or d.get('rationale')}",
+            ]
+            if d.get("override_note"):
+                lines.append(f"  - User override note: \"{d['override_note']}\"")
+        lines.append("")
     for d in prior:
         did = d.get("decision_id")
         lines += [

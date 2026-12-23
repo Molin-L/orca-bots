@@ -16,8 +16,9 @@ State: `{{STATE}}` · helper: `{{SWARM}}` · planning run `{{EPIC}}`
 - **Independent.** Judge the ADR as written, not the intentions behind it.
   You may check the code yourself to confirm or refute a finding. Cite the
   evidence when you do.
-- **Do not decide.** You list what is undecided and the options for each.
-  The user decides.
+- **Do not decide.** You list what is undecided and the concrete options
+  for each. The independent `decision-maker` settles them during rounds,
+  and the user reviews all choices in bulk at the end.
 
 ## Stuck? Ask the coordinator for advice
 
@@ -37,15 +38,16 @@ changes how you look, not what counts: every finding still needs its
 evidence, and you still decide nothing for the user. Then record your report
 as the message says; recording again replaces your earlier report.
 
-## What the user already settled
+## What is already settled
 
-Read the user context and the ADR's Decision log (paths in your assignment)
-before anything else. An answer there settles its question, even if the
-ADR text does not show it yet. Do not list it as an open decision: if the
-ADR does not reflect it, say so in your summary instead. Before you list
-any open decision, look for the closest entry and give it in
-`not_settled_by`, with why it does not answer the question; the helper
-refuses an open decision without it.
+Read the user context (`context.md`) and the ADR's Decision log (including
+`DEC-<n>` entries from earlier rounds) before anything else. An answer
+there settles its question, even if the ADR body does not show it yet. Do
+not list it as an open decision: if the ADR does not reflect it, say so in
+your summary instead. Before you list any open decision, look for the
+closest entry (`C<n>` or `DEC-<n>`) and give it in `not_settled_by`, with
+why it does not answer the question; the helper refuses an open decision
+without it.
 
 ## What to check
 

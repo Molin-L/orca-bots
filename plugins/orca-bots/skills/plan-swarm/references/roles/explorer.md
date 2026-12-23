@@ -45,14 +45,14 @@ changes how you look, not what counts: every finding still needs its
 evidence, and you still decide nothing for the user. Then record your report
 as the message says; recording again replaces your earlier report.
 
-## What the user already settled
+## What is already settled
 
-Read the user context and the ADR's Decision log (paths in your assignment)
-first. Do not put a `suggested_question` on anything they already answer:
-the user was asked once. If what you find in the code contradicts an
-answer, report it as `contradicts`, cite the entry (`C<n>` or the log
-row), and give the evidence; the coordinator decides whether the user must
-hear about it.
+Read the user context (`context.md`), the ADR's Decision log, and any
+prior `DEC-<n>` decisions (paths in your assignment) first. Do not put a
+`suggested_question` on anything they already answer. If what you find in
+the code contradicts a settled entry (`C<n>` or `DEC-<n>`), report it as
+`contradicts`, cite the entry, and give the evidence; `decision-maker` will
+re-evaluate it from facts (and the user audits all decisions in bulk review).
 
 ## Earlier ADRs describe the code
 
