@@ -1310,8 +1310,11 @@ def check_grounded(findings, gaps):
         elif x["basis"] == "plan" and not x.get("plan_ref"):
             errs.append(f"{tag}: basis plan needs the plan_ref it violates")
         elif x["basis"] == "fact" and not x.get("evidence"):
-            errs.append(f"{tag}: basis fact needs evidence (failing command and its "
-                        "output, or a reproduction)")
+            errs.append(f"{tag}: basis fact needs evidence of a fault within the "
+                        "plan/ADR scope or a regression in existing behaviour "
+                        "(failing command and its output, or a reproduction); "
+                        "an edge case the ADR did not consider is non-blocking "
+                        "(put it in deferred_edge_cases, not findings)")
     if not isinstance(gaps, list):
         return errs + ["plan_gaps must be a list"]
     for i, g in enumerate(gaps):
@@ -1415,6 +1418,8 @@ def cmd_review(a):
         errs += check_grounded(rec["findings"], rec.get("plan_gaps") or [])
     if not rec.get("summary"):
         errs.append("summary is required")
+    if "deferred_edge_cases" in rec and not isinstance(rec["deferred_edge_cases"], list):
+        errs.append("deferred_edge_cases must be a list")
     if "agent_designs" not in rec:
         errs.append("agent_designs is required (use [] when there are none)")
     else:
@@ -1524,8 +1529,10 @@ def cmd_design(a):
 
 def cmd_rework(a):
     f = load_feature(a.epic, a.feature)
-    if f.get("state") != "changes_requested":
-        die(f"{a.feature} is {f.get('state')}; rework follows changes_requested")
+    state = f.get("state")
+    if state != "changes_requested" and not (state == "review_failed" and a.drop):
+        die(f"{a.feature} is {state}; rework follows changes_requested "
+            "(or review_failed with --drop to strike out-of-scope findings)")
     if not f.get("implementor"):
         die(f"no implementor dispatch recorded for {a.feature}")
     last = reviews_of(a.epic, a.feature)[-1]
@@ -1558,6 +1565,9 @@ def cmd_rework(a):
             print(f"{a.feature}: no blocker or major finding left -> passed; it merges "
                   "with its phase")
             return
+        if state == "review_failed":
+            die(f"{a.feature} is review_failed and blocking findings remain after "
+                "--drop; use `steer --extra-round` or `decide --kind review_failure`")
     lines = [f"Review round {last['round']} of feature {a.feature}: "
              f"{last['verdict']}. {last['summary']}", "",
              "Fix every blocker and major finding below, within the plan. Do only "
@@ -3186,6 +3196,13 @@ def cmd_report(a):
                 for x in r.get("dropped") or []:
                     det.append(f"- [dropped as over-design] {x.get('summary', '')} "
                                f"({x.get('why', '')})")
+                for d in r.get("deferred_edge_cases") or []:
+                    if isinstance(d, dict):
+                        det.append(f"- [deferred edge case (non-blocking)] "
+                                   f"{d.get('case', '')} ({d.get('where', '')})"
+                                   + (f": {d['note']}" if d.get("note") else ""))
+                    else:
+                        det.append(f"- [deferred edge case (non-blocking)] {d}")
             if steers:
                 det += ["", "The coordinator stepped in:"] + [
                     f"- steer-{x['n']}{' (the implementor asked for advice)' if x.get('asked') else ''}"

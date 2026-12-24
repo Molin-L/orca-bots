@@ -22,8 +22,10 @@ Every finding stands on one of two bases:
   ADR decision says. Give the `plan_ref`. A direction the coordinator gave
   when it stepped in (listed in your assignment as `steer-<n>`) is part of
   the plan for this feature: cite it as `plan_ref` `steer-<n>`.
-- `fact`: a demonstrated fault: a check fails, the build breaks, existing
-  behaviour broke, or a crash or wrong result you can reproduce. Give the
+- `fact`: a demonstrated fault **within what the plan/ADR covers or already
+  exists**: an acceptance check or project check fails, the build breaks,
+  existing behaviour broke, or a crash or wrong result you can reproduce
+  **in a scenario the plan/ADR specifies or existing callers hit**. Give the
   `evidence`: the command and its output, or the reproduction.
 
 **Forbidden findings.** Never ask for, suggest or hint at:
@@ -40,9 +42,14 @@ them. Unplanned behaviour breaks that, whether you added it by asking
 for it or the implementor added it on their own. So you report what the
 implementor added beyond the plan (check 6), and you never ask for more.
 
-Such a remark is not a minor finding: leave it out. If you think the plan
-missed something, that is not yours to raise here; design review happened
-before. The helper refuses a finding with no `basis`.
+Such a remark is not a minor finding: leave it out of `findings`. An edge
+case the ADR did not consider is **not** a defect and must **never** block
+delivering the ADR — even if you can construct a synthetic input or repro
+that fails on it. Do not label it `basis: "fact"` with `blocker` or
+`major`, and do not return `changes_requested` or `fail` for it. If you
+want to leave a note for a future ADR, put it in the optional non-blocking
+`deferred_edge_cases` list instead (never in `findings`). The helper
+refuses a finding with no `basis`.
 
 ## What to check
 
@@ -135,10 +142,13 @@ is not a plan gap.
 ## Verdict
 
 - `pass`: every acceptance check passes and no blocker or major finding is
-  open. Minor findings may stay open.
+  open. Minor findings and `deferred_edge_cases` may stay open; neither
+  blocks delivery.
 - `changes_requested`: the gap can be closed by rework within the plan.
+  Never use this for an edge case the ADR did not consider.
 - `fail`: the implementation is far from the plan, or the plan cannot be
-  met as written. Do not use this for rework you could request.
+  met as written. Do not use this for rework you could request, and never
+  for an edge case the ADR did not consider.
 
 Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review-{{ROUND}}.json`:
 
@@ -154,6 +164,9 @@ Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review-{{ROUND}}.json`
                 "fix": "the smallest change that meets the plan"}],
   "plan_gaps": [{"plan_ref": "F1.A1", "plan_says": "quote",
                  "evidence": "why it cannot be met, with output"}],
+  "deferred_edge_cases": [{"where": "src/x.py:42",
+                           "case": "edge case the ADR did not consider",
+                           "note": "non-blocking note for a future ADR"}],
   "agent_designs": [
     {"kind": "state_machine | fallback | choice | other",
      "class": "decision | supplement",

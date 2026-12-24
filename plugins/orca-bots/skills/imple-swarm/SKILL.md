@@ -55,8 +55,10 @@ describing the code, and every plan after that rests on guesses. So:
     **not** pass it on and do **not** invoke the decision-maker. Reply to
     the worker: "Out of scope: build what the plan says (<plan ref>)."
   - a reviewer finding that asks for handling, validation, retries,
-    options, tests or robustness the plan does not name is over-design.
-    It is not a finding. Leave it out of the rework (see below).
+    options, tests or robustness the plan does not name — **including an
+    edge case the ADR did not consider, even with a synthetic repro labeled
+    `basis: "fact"`** — is over-design. It is not a defect and must never
+    block delivering the ADR. Leave it out of the rework (see below).
 - **Just-in-case code is removed, not discussed.** Behaviour the plan does
   not need is a scope violation; the implementor removes it. Only behaviour
   the plan needed but left open is a design decision to settle.
@@ -326,8 +328,8 @@ Handle each wake by what woke you:
 | reviewer reports done | read what `review` printed (it is in `SWARM status`) |
 | ↳ `passed` | nothing; it merges with its phase |
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs a decision: settle each with `SWARM decide --kind agent_design` (see "Agent-added design" below) |
-| ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions via `decision-maker` (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan. It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and design decisions to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
-| ↳ `review_failed` | step in first (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, launch `SWARM decide --epic <slug> --kind review_failure --feature <F>` and apply its decision (`re-plan`, `feature-status --status accepted`, or `--status abandoned`) |
+| ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions via `decision-maker` (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan (including an edge case the ADR did not consider, even if labeled `basis: "fact"`). It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and design decisions to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
+| ↳ `review_failed` | first check whether the blocking finding(s) are out-of-scope edge cases the ADR did not consider: if so, drop them with `SWARM rework --epic <slug> --feature <F> --drop <n> --why "<plan ref>: not in the ADR"`, which passes the feature if nothing blocking remains. Otherwise step in (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, launch `SWARM decide --epic <slug> --kind review_failure --feature <F>` and apply its decision (`re-plan`, `feature-status --status accepted`, or `--status abandoned`) |
 | decision-maker reports done | inspect `SWARM decisions --epic <slug> --id <DEC-ID>`. For `agent_design`, the answer was already auto-applied (if the feature moved to `changes_requested`, run `rework`; if `passed`, it merges with its phase). For `planner_question` / `gap` / `review_failure` / merge issues, apply `chosen_option` and `answer` immediately |
 | implementor `ask` | a clarification or fact: see "Gaps" below. **Advice** ("Advice: …", stuck on how to build it): step in (above) and answer with `SWARM steer … --reply-to <message id>` |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone. Replace a reviewer that is really lost with `SWARM launch reviewer … --again` |
