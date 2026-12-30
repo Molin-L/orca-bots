@@ -34,20 +34,40 @@ Your authority hierarchy (highest first):
    work items** (epics, issues, MRs, notes).
 2. **Prior recorded decisions** (`DEC-<n>` in Decision History): stay
    consistent across rounds unless new verified evidence contradicts an
-   earlier decision, in which case state explicitly which `DEC-<k>` is
-   superseded and why.
+   earlier decision **or reveals an exact codebase field, invariant, or
+   mechanism that eliminates a heuristic, race, or accepted loss that
+   `DEC-<k>` tolerated** — in either case, supersede it explicitly in
+   `"supersedes": ["DEC-k"]` and state why.
 3. **Accepted ADRs and research reports** in the repository.
 4. **Verified codebase and environment facts** from this round's explorer
    findings, the challenger report, or targeted `explorer` subagents you
    spawn yourself.
 
-## Anti-over-design rule
+## Anti-over-design & root-cause rule
 
 - Settle every open decision concretely so an implementor has nothing left
   to guess (explicit interfaces, schemas, error behaviour, state
   transitions, defaults).
 - Reject speculative abstractions, just-in-case fallbacks, and unnecessary
   knobs not required by the user's need or work items.
+- **Remove the cause or a whole class of failure.** Prefer exact codebase
+  fields, terminal states, and invariants over polling/count/timeout
+  heuristics ("read N times with no change").
+- **Challenger and explorer options are candidate framings, NOT a closed
+  menu.** Whenever every supplied option either relies on a lossy heuristic
+  or accepts avoidable data loss, staleness, or races, treat that as a false
+  dichotomy: inspect every field on the relevant struct, row, schema, or
+  wire format (`sub-explore` if needed) and **synthesize your own option**
+  (`"option_source": "synthesized"`) when an existing field or mechanism
+  solves the root cause.
+- **Never accept data loss quietly.** Do not pick an option that accepts data
+  loss, dropped events/fills, silent truncation, or unrecoverable divergence
+  — and never ask for a test that locks in avoidable loss — unless you are in
+  a dedicated 1-decision session, have checked **every** available field,
+  status flag, counter, and signal on the relevant structs/messages, and
+  proved in `"loss_audit.fields_checked"` (`path:line`) why none of them can
+  prevent the loss. Any `"accepts_loss": true` decision is shown to the user
+  at the top of the bulk review before acceptance.
 - Prefer adopting simpler alternatives from exploration/challenge when
   evidence shows they reuse existing code cleanly without sacrificing the
   user's decision drivers.
@@ -81,10 +101,14 @@ Write your decisions to
       "kind": "open_decision | alternative | contradiction | risk | design_issue",
       "adr_section": "Decision §3 | Options considered | Implementation advice",
       "question": "Exact question being settled",
-      "chosen_option": "Short label of the selected option",
+      "chosen_option": "Short label of the selected option (either from candidate options or synthesized by you from codebase facts)",
+      "option_source": "provided | synthesized",
+      "supersedes": [],
       "decision": "Concrete, unambiguous specification to fold into the ADR so an implementor has nothing left to decide",
       "rationale": "Clear explanation of WHY this option was chosen over the alternatives",
       "tradeoffs": "Explicit tradeoffs and considerations: what this optimizes for, what it gives up, and operational/maintenance implications",
+      "accepts_loss": false,
+      "loss_audit": null,
       "non_selected_options": [
         {
           "option": "Label of a rejected option",
@@ -114,6 +138,24 @@ Requirements enforced by `decision-record`:
 - Every decision item MUST have:
   - `kind` in `open_decision | alternative | contradiction | risk | design_issue`
   - non-empty strings: `topic`, `question`, `chosen_option`, `decision`, `rationale`, `tradeoffs`
+  - `option_source`: `"provided"` or `"synthesized"`
+  - `accepts_loss`: boolean (`false` unless this decision knowingly accepts
+    data loss, dropped events/updates, truncation, or unrecoverable divergence)
+  - `loss_audit`: `null` when `accepts_loss` is `false`; REQUIRED object when
+    `accepts_loss` is `true` (only permitted in a 1-decision session):
+    ```json
+    {
+      "what_is_lost": "Exact event, fill, record, or state transition that can be lost",
+      "trigger": "Concrete runtime condition under which the loss occurs",
+      "fields_checked": [
+        {
+          "source": "path/to/file:line",
+          "field": "Every field, status enum, counter, or signal on the struct/row/protocol",
+          "why_insufficient": "Fact-based reason this field cannot prevent or detect the loss"
+        }
+      ]
+    }
+    ```
   - `non_selected_options`: non-empty list of objects, each with `option`, `pros` (list), `cons` (list), and `why_rejected` (non-empty string) — so the human bulk reviewer always sees what was NOT chosen and why
   - `facts`: non-empty list of `{"source", "statement"}` objects
   - `confidence`: `"high"`, `"medium"`, or `"low"`

@@ -26,8 +26,11 @@ drives this; roles call `gap` and `review`. Subcommands:
   explorer-finding ...          record an explorer's findings JSON (explorer calls)
   explore-status ...            show explorer subagent findings for a decision or planner
   decision-record --epic --id   validate and record the JSON decision (decision-maker calls)
+  ack-loss --epic --id --note   record explicit user acknowledgement on an accepts_loss decision
   decisions --epic SLUG         list or inspect recorded / open decisions
   decisions-doc --epic SLUG     write the full-context decision document (--commit to repo)
+  better-review --epic SLUG     launch a fresh read-only better-decision audit before deliver
+  better-record --epic --file   validate and record the better-reviewer's JSON audit
   rework --epic --feature       send the last review's findings to the implementor
                                 (--drop N --why: strike an over-design finding;
                                 --direction FILE: add the coordinator's direction)
@@ -66,7 +69,8 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 ROLE_DIR = SKILL_DIR / "references" / "roles"
-ROLES = ("planner", "implementor", "reviewer", "decision-maker", "explorer")
+ROLES = ("planner", "implementor", "reviewer", "decision-maker", "explorer",
+         "better-reviewer")
 LAUNCH_ROLES = ("planner", "implementor", "reviewer")   # via `launch` subcommand
 SELF_ROLE = "coordinator"                               # the session the user talks to
 CONFIG_ROLES = (SELF_ROLE,) + ROLES                     # SELF_ROLE: `start`
@@ -98,6 +102,12 @@ DECISION_KINDS = ("planner_question", "agent_design", "gap", "review_failure",
                   "merge_conflict", "integration_failure", "unmerged_feature",
                   "design_issue")
 DECISION_CONFIDENCE = ("high", "medium", "low")
+OPTION_SOURCES = ("provided", "synthesized")
+BETTER_QUALIFYING_REASONS = (
+    "eliminates_loss_or_race",
+    "exact_invariant_replaces_heuristic",
+    "deletes_state_machine_same_guarantees",
+)
 EXPLORER_KINDS = ("fact", "contradicts", "confirms", "alternative", "risk", "unknown")
 ACTIVE = ("implementing", "reviewing", "rework")
 
@@ -134,6 +144,7 @@ DEFAULT_CONFIG = {
         "reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
         "decision-maker": {"harness": "claude", "model": "opus", "effort": "high"},
         "explorer": {"harness": "claude", "model": "opus", "effort": "medium"},
+        "better-reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
     "limits": {"max_review_rounds": 3, "max_parallel_features": 4,
                "max_decision_explorers": 4,
@@ -222,7 +233,12 @@ def role_settings(cfg, role):
         return d
     merged = layer(DEFAULT_CONFIG["defaults"])
     merged.update(layer(cfg["defaults"]))
-    merged.update(layer(cfg["roles"].get(role)))
+    role_cfg = cfg["roles"].get(role)
+    if role_cfg is None and role == "better-reviewer":
+        role_cfg = (cfg["roles"].get("challenger")
+                    or cfg["roles"].get("reviewer")
+                    or DEFAULT_CONFIG["roles"].get(role))
+    merged.update(layer(role_cfg))
     if merged.get("surface", "chat") not in SURFACES:
         die(f"role {role}: surface {merged['surface']!r} not one of {SURFACES}")
     if merged["harness"] not in HARNESSES:
@@ -473,6 +489,126 @@ def reviews_of(epic, feature):
                                          key=lambda p: int(p.stem.split("-")[1]))]
 
 
+# ---------------------------------------------------------------- better-review
+
+def better_review_dir(epic):
+    return state_dir(epic) / "better-review"
+
+
+def validate_better_review(rec):
+    """Strict anti-noise validator for better-reviewer reports (shared with plan-swarm)."""
+    errs = []
+    verdict = rec.get("verdict")
+    if verdict not in ("clean", "findings"):
+        errs.append("verdict must be 'clean' or 'findings'")
+    if not isinstance(rec.get("summary"), str) or not rec["summary"].strip():
+        errs.append("summary must be a non-empty string")
+    findings = rec.get("findings")
+    if not isinstance(findings, list):
+        errs.append("findings must be a list")
+        return errs
+    if verdict == "clean" and findings:
+        errs.append("verdict 'clean' must have empty findings: []")
+    if verdict == "findings" and not findings:
+        errs.append("verdict 'findings' requires at least one qualifying finding")
+    for i, f in enumerate(findings):
+        tag = f"findings[{i}]"
+        if not isinstance(f, dict):
+            errs.append(f"{tag}: must be an object")
+            continue
+        if f.get("qualifying_reason") not in BETTER_QUALIFYING_REASONS:
+            errs.append(f"{tag}: qualifying_reason must be one of {BETTER_QUALIFYING_REASONS}")
+        for k in ("title", "where", "current_design", "better_decision", "tradeoffs"):
+            if not isinstance(f.get(k), str) or not f[k].strip():
+                errs.append(f"{tag}: {k} must be a non-empty string")
+        if not (f.get("plan_ref") or f.get("adr_section")):
+            errs.append(f"{tag}: plan_ref (or adr_section) is required")
+        if not isinstance(f.get("eliminates_loss"), bool):
+            errs.append(f"{tag}: eliminates_loss must be a boolean")
+        ev = f.get("evidence")
+        if not isinstance(ev, list) or not ev or not all(
+                isinstance(e, str) and ":" in e for e in ev):
+            errs.append(f"{tag}: evidence must be a non-empty list of concrete "
+                        "`path:line` citations")
+    return errs
+
+
+def cmd_better_review(a):
+    """Launch a fresh read-only better-reviewer session on the merged epic branch
+    with ONLY the code diff, ADR/plan, and direct user context."""
+    d = state_dir(a.epic)
+    epic = read_json(d / "epic.json")
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    if (bdir / "report.json").exists() and not a.again:
+        die(f"better-review already recorded ({bdir / 'report.json'}); pass --again to re-run")
+    ws = epic["workspace"]
+    base = epic.get("base_commit") or (epic.get("delivery") or {}).get("base_commit") or "HEAD~1"
+    assignment = (
+        f"Pre-delivery root-cause audit for epic `{a.epic}` ({epic.get('title') or a.epic}).\n\n"
+        f"- **Workspace**: `{ws}` (branch `{epic.get('branch')}`)\n"
+        f"- **Diff to audit**: `git -C {shlex.quote(ws)} diff {base}...HEAD`\n"
+        + (f"- **Accepted ADR**: `{Path(ws) / epic['adr']}`\n" if epic.get("adr") else "")
+        + f"- **Approved plan**: `{d / 'plan.json'}` · `{d / 'plan.md'}`\n\n"
+        + context_lines(a.epic, "the ADR and plan")
+        + "Inspect the merged diff and the surrounding struct/schema/protocol files it "
+          "touches. Report ONLY findings that meet the strict anti-noise gate; if none "
+          "qualify, record `\"verdict\": \"clean\"` with `\"findings\": []`.\n")
+    brief = write_brief(a.epic, "better-review", render("better-reviewer", a.epic, None, assignment))
+    out = start_role("better-reviewer", a.epic, f"{a.epic}: better-review",
+                     f"path:{ws}", a.dry_run, spec_file=brief)
+    write_json(bdir / "request.json", {
+        "epic": a.epic, "base_commit": base, "created": now(),
+        "dispatch": out.get("dispatch"), "task": out.get("task"),
+        "reviewer": out.get("harness"), "status": "open"})
+    print(json.dumps({"epic": a.epic, "better_review_dir": str(bdir), "launch": out}, indent=2))
+
+
+def cmd_better_record(a):
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    rec = read_json(a.file)
+    errs = validate_better_review(rec)
+    if errs:
+        die("; ".join(errs))
+    for i, f in enumerate(rec["findings"], 1):
+        f["id"] = f"BR-{i}"
+    rec.update({"epic": a.epic, "recorded": now(),
+                "reviewer": role_settings(load_config(), "better-reviewer")})
+    out_path = bdir / "report.json"
+    write_json(out_path, rec)
+    req_p = bdir / "request.json"
+    if req_p.exists():
+        req = read_json(req_p)
+        req.update(status="recorded", recorded_at=rec["recorded"])
+        write_json(req_p, req)
+    print(f"better-review recorded: {rec['verdict']} ({len(rec['findings'])} finding(s))")
+    if rec["findings"]:
+        print("coordinator next: launch one isolated `decide --kind design_issue` per "
+              "better-review finding before delivery")
+    else:
+        print("coordinator next: verdict is clean — proceed to `decisions-doc`, `report`, and `deliver`")
+    print("better-reviewer: report recorded. Send worker_done now, then stop")
+
+
+def release_better_review(epic, dry):
+    bdir = better_review_dir(epic)
+    if not (bdir / "report.json").exists() or dry:
+        return
+    log = state_dir(epic) / "releases.jsonl"
+    gone = {x["dispatch"] for x in load_jsonl(log)}
+    for l in launches_for(epic, f"{epic}: better-review"):
+        if l["dispatch"] in gone:
+            continue
+        w = orca(["orchestration", "worker-show", "--dispatch", l["dispatch"]], allow_fail=True)
+        if find_key(w, "stage") != "settled":
+            continue
+        if release(l, dry):
+            with open(log, "a") as fh:
+                fh.write(json.dumps({"at": now(), "dispatch": l["dispatch"],
+                                     "title": l["title"]}) + "\n")
+
+
 # ---------------------------------------------------------------- delivery
 # Where the work lands is decided once, with the user, before anything is
 # built: the target branch (often a release train, not the default branch),
@@ -668,6 +804,26 @@ def context_lines(epic, also="the plan and ADR"):
             "they settle is settled: do not ask about it again, and do not raise "
             "it as an open question. If what you find contradicts a settled "
             "entry, report that with evidence and cite the entry (`C<n>`).\n\n")
+
+
+def append_user_context(epic, entry_text, source="user"):
+    """Append a `- C<n>:` entry to context.md and return the assigned C<n> ID."""
+    p = context_path(epic)
+    if not p.exists():
+        return None
+    text = p.read_text()
+    nums = [int(m.group(1)) for m in re.finditer(r"^- C(\d+):", text, re.M)]
+    cid = f"C{(max(nums) + 1) if nums else 1}"
+    line = f'- {cid}: "{entry_text}" ({source}, {now()[:10]})'
+    m = re.search(r"^## What the user already said\s*$", text, re.M)
+    if m:
+        nxt = re.search(r"^## ", text[m.end():], re.M)
+        end = m.end() + nxt.start() if nxt else len(text)
+        text = text[:end].rstrip() + "\n" + line + "\n\n" + text[end:].lstrip()
+    else:
+        text = text.rstrip() + "\n\n" + line + "\n"
+    p.write_text(text)
+    return cid
 
 
 def cmd_init(a):
@@ -1332,6 +1488,26 @@ def fmt_gap(g):
             f"evidence: {g.get('evidence')}")
 
 
+def check_root_cause_flaws(items):
+    """High-bar non-rework escalation when touched code proves the plan itself
+    mandates avoidable data loss or a lossy heuristic despite an existing field/invariant."""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        return ["root_cause_flaws must be a list (use [] when there are none)"]
+    errs = []
+    for i, x in enumerate(items):
+        tag = f"root_cause_flaws[{i}]"
+        if not isinstance(x, dict):
+            errs.append(f"{tag}: must be an object")
+            continue
+        for k in ("plan_ref", "where", "flaw", "existing_mechanism", "evidence"):
+            if not x.get(k):
+                errs.append(f"{tag}: {k} is required (only report plan-level data loss "
+                            "or heuristics proven replaceable by path:line evidence)")
+    return errs
+
+
 def check_designs(items, known):
     errs = []
     if not isinstance(items, list):
@@ -1424,11 +1600,13 @@ def cmd_review(a):
         errs.append("agent_designs is required (use [] when there are none)")
     else:
         errs += check_designs(rec["agent_designs"], load_designs(a.epic, a.feature))
+    errs += check_root_cause_flaws(rec.get("root_cause_flaws"))
     if errs:
         die("; ".join(errs))
     maxr = max_rounds(f)
     if rnd > maxr:
         die(f"{a.feature} already has {maxr} review rounds")
+    rec.setdefault("root_cause_flaws", [])
     rec.update({"feature": a.feature, "round": rnd, "recorded": now(),
                 "reviewer": f.get("reviewer_harness"),
                 "head": git("rev-parse", "HEAD", cwd=f.get("worktree")) or None})
@@ -1438,6 +1616,10 @@ def cmd_review(a):
     if new:
         print(f"agent-added designs: {', '.join(new)} "
               f"({len(pending)} decision(s) waiting for the user)")
+    if rec["root_cause_flaws"]:
+        print(f"ROOT-CAUSE PLAN FLAW(S) on {a.feature}: {len(rec['root_cause_flaws'])} item(s) "
+              f"— launch `decide --epic {a.epic} --kind design_issue --feature {a.feature}` "
+              "to evaluate replacing the lossy heuristic/flaw before delivery")
     if rec["verdict"] == "pass" and pending:
         state, nxt = "awaiting_decision", (
             "ask the user about each pending decision (`designs --pending`), then "
@@ -1745,10 +1927,32 @@ def cmd_attention(a):
     plan = load_plan(a.epic)
     hits, later = 0, []
     release_decisions(a.epic, False)
+    release_better_review(a.epic, False)
+    unacked = unacked_loss_decisions(a.epic)
+    if unacked:
+        hits += 1
+        ids = ", ".join(x["decision_id"] for x in unacked)
+        print(f"ALERT — accepted data loss / compromise awaiting user confirmation: {ids}")
+        print("  - show the user each decision's `loss_audit` (`decisions --id DEC-N`), "
+              "then either supersede/fix it or record explicit user approval with "
+              "`ack-loss --epic <slug> --id DEC-N --note \"...\"` (never pass along quietly)")
+    br = read_json(better_review_dir(a.epic) / "report.json", default={})
+    if br and br.get("verdict") == "findings" and not br.get("resolved"):
+        unresolved = [f for f in (br.get("findings") or []) if not f.get("decision_id")]
+        if unresolved:
+            hits += 1
+            print(f"better-review: {len(unresolved)} root-cause finding(s) awaiting "
+                  "`decide --kind design_issue`")
     for ph in plan["phases"]:
         for pf in ph["features"]:
             st = load_feature(a.epic, pf["id"])
             release_reviewers(a.epic, pf["id"], False)
+            revs = reviews_of(a.epic, pf["id"])
+            flaws = [fl for r in revs for fl in (r.get("root_cause_flaws") or [])]
+            if flaws and not st.get("flaws_decided"):
+                hits += 1
+                print(f"{pf['id']}: reviewer flagged {len(flaws)} root_cause_flaws item(s) — "
+                      f"run `decide --epic {a.epic} --kind design_issue --feature {pf['id']}`")
             why = attention_reasons(a.epic, pf, st)
             if why and st.get("state") == "reviewing":
                 # `steer` refuses here, so listing it as work invites a wait loop
@@ -2098,6 +2302,90 @@ def load_decision_index(epic):
     return load_jsonl(decisions_dir(epic) / "index.jsonl")
 
 
+def rewrite_decision_index(epic):
+    """Rebuild decisions/index.jsonl from canonical DEC-*/decision.json files."""
+    dd = decisions_dir(epic)
+    if not dd.exists():
+        return
+    files = sorted(dd.glob("DEC-*/decision.json"),
+                   key=lambda p: int(p.parent.name.split("-")[1]))
+    lines = []
+    for dp in files:
+        full = read_json(dp)
+        lines.append(json.dumps({
+            "decision_id": full["decision_id"],
+            "kind": full["kind"],
+            "recorded": full["recorded"],
+            "feature": full.get("feature"),
+            "phase": full.get("phase"),
+            "design_id": full.get("design_id"),
+            "plan_ref": full.get("plan_ref"),
+            "scope": full.get("scope"),
+            "question": full.get("question"),
+            "decision": full["decision"],
+            "chosen_option": full["chosen_option"],
+            "option_source": full.get("option_source", "provided"),
+            "supersedes": full.get("supersedes") or [],
+            "accepts_loss": bool(full.get("accepts_loss", False)),
+            "loss_audit": full.get("loss_audit"),
+            "loss_acknowledged": full.get("loss_acknowledged"),
+            "loss_ack_note": full.get("loss_ack_note"),
+            "answer": full["answer"],
+            "rationale": full["rationale"],
+            "facts": full["facts"],
+            "confidence": full["confidence"],
+            "explorers_count": len(full.get("explorers") or []),
+            "file": str(dp),
+        }))
+    (dd / "index.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""))
+
+
+def validate_loss_audit(rec, prefix=""):
+    """Shared validator for `accepts_loss` + `loss_audit` across plan-swarm and
+    imple-swarm. Never allow a decision to accept data loss quietly."""
+    p = f"{prefix}: " if prefix else ""
+    errs = []
+    if not isinstance(rec.get("accepts_loss"), bool):
+        errs.append(f"{p}accepts_loss is required and must be a boolean (true | false)")
+        return errs
+    audit = rec.get("loss_audit")
+    if not rec["accepts_loss"]:
+        return errs
+    if not isinstance(audit, dict):
+        errs.append(f"{p}accepts_loss is true, so loss_audit object is required "
+                    "(what_is_lost, trigger, fields_checked)")
+        return errs
+    for k in ("what_is_lost", "trigger"):
+        if not isinstance(audit.get(k), str) or not audit[k].strip():
+            errs.append(f"{p}loss_audit.{k} must be a non-empty string")
+    fc = audit.get("fields_checked")
+    if not isinstance(fc, list) or not fc:
+        errs.append(f"{p}loss_audit.fields_checked must be a non-empty list enumerating "
+                    "every available struct/row/protocol field or signal (with path:line) "
+                    "and proving why none can prevent the loss")
+    else:
+        for i, item in enumerate(fc):
+            ftag = f"{p}loss_audit.fields_checked[{i}]"
+            if not isinstance(item, dict):
+                errs.append(f"{ftag} must be an object")
+                continue
+            for k in ("source", "field", "why_insufficient"):
+                if not isinstance(item.get(k), str) or not item[k].strip():
+                    errs.append(f"{ftag}.{k} must be a non-empty string")
+    return errs
+
+
+def unacked_loss_decisions(epic):
+    """Return decisions that accept data loss and have not been superseded or
+    explicitly acknowledged by the user."""
+    idx = load_decision_index(epic)
+    superseded = {s for x in idx for s in (x.get("supersedes") or [])}
+    return [x for x in idx
+            if x.get("accepts_loss")
+            and x["decision_id"] not in superseded
+            and not x.get("loss_acknowledged")]
+
+
 def next_decision_id(epic):
     dd = decisions_dir(epic)
     nums = [int(x["decision_id"].split("-")[1]) for x in load_decision_index(epic)
@@ -2246,6 +2534,15 @@ def collect_auto_facts(epic_slug, kind, feature=None, design_id=None, phase=None
                 {"id": pf["id"], "title": pf.get("title"),
                  "state": load_feature(epic_slug, pf["id"]).get("state", "planned")}
                 for pf in ph.get("features") or []]
+    elif kind == "design_issue":
+        if feature:
+            revs = reviews_of(epic_slug, feature)
+            flaws = [fl for r in revs for fl in (r.get("root_cause_flaws") or [])]
+            if flaws:
+                facts["root_cause_flaws"] = flaws
+        br = read_json(better_review_dir(epic_slug) / "report.json", default={})
+        if br and br.get("findings"):
+            facts["better_review_findings"] = br["findings"]
     return facts
 
 
@@ -2558,6 +2855,18 @@ def cmd_decision_record(a):
     for field in ("decision", "chosen_option", "answer", "rationale"):
         if not isinstance(rec.get(field), str) or not rec[field].strip():
             errs.append(f"{field} must be a non-empty string")
+    opt_src = rec.get("option_source")
+    if opt_src is None:
+        opt_src = ("provided" if rec.get("chosen_option") in (req.get("options") or [])
+                   else "synthesized")
+        rec["option_source"] = opt_src
+    elif opt_src not in OPTION_SOURCES:
+        errs.append(f"option_source must be one of {OPTION_SOURCES}")
+    sup = rec.get("supersedes")
+    if sup is not None and (not isinstance(sup, list) or not all(
+            isinstance(x, str) and re.fullmatch(r"DEC-\d+", x) for x in sup)):
+        errs.append("supersedes must be a list of DEC-<n> strings")
+    errs += validate_loss_audit(rec)
     facts = rec.get("facts")
     if not isinstance(facts, list) or not facts:
         errs.append("facts must be a non-empty list of {source, statement} objects")
@@ -2596,28 +2905,23 @@ def cmd_decision_record(a):
     write_json(dec_path, full)
     req.update(status="decided", decided_at=full["recorded"], decision_file=str(dec_path))
     write_json(dec_dir / "request.json", req)
-
-    idx_entry = {
-        "decision_id": a.id,
-        "kind": full["kind"],
-        "recorded": full["recorded"],
-        "feature": full.get("feature"),
-        "phase": full.get("phase"),
-        "design_id": full.get("design_id"),
-        "plan_ref": full.get("plan_ref"),
-        "scope": full.get("scope"),
-        "question": full.get("question"),
-        "decision": full["decision"],
-        "chosen_option": full["chosen_option"],
-        "answer": full["answer"],
-        "rationale": full["rationale"],
-        "facts": full["facts"],
-        "confidence": full["confidence"],
-        "explorers_count": len(explorers),
-        "file": str(dec_path),
-    }
-    with open(decisions_dir(a.epic) / "index.jsonl", "a") as fh:
-        fh.write(json.dumps(idx_entry) + "\n")
+    rewrite_decision_index(a.epic)
+    if req.get("kind") == "design_issue":
+        if req.get("feature"):
+            save_feature(a.epic, req["feature"], flaws_decided=a.id)
+        br_path = better_review_dir(a.epic) / "report.json"
+        if br_path.exists():
+            br = read_json(br_path)
+            changed = False
+            for f_item in br.get("findings") or []:
+                if not f_item.get("decision_id"):
+                    f_item["decision_id"] = a.id
+                    changed = True
+                    break
+            if changed:
+                if all(x.get("decision_id") for x in (br.get("findings") or [])):
+                    br["resolved"] = now()
+                write_json(br_path, br)
 
     nxt = "apply the decision from decision.json"
     if req.get("kind") == "agent_design" and req.get("feature") and req.get("design_id"):
@@ -2633,9 +2937,33 @@ def cmd_decision_record(a):
     elif req.get("kind") == "review_failure":
         nxt = f"apply {full['chosen_option']} to feature {req.get('feature')}"
 
-    print(f"{a.id} recorded ({full['chosen_option']}): {full['decision']}")
+    print(f"{a.id} recorded ({full['chosen_option']}, {full.get('option_source')}): "
+          f"{full['decision']}")
+    if full.get("accepts_loss"):
+        print(f"WARNING: {a.id} accepts data loss/compromise (`accepts_loss: true`). "
+              "Show `loss_audit` to the user immediately and run "
+              f"`ack-loss --epic {a.epic} --id {a.id} --note \"...\"` (or supersede it) "
+              "before `deliver` — never pass it along quietly as a release note.")
     print(f"coordinator next: {nxt}")
     print("decision-maker: decision recorded. Send worker_done now, then stop")
+
+
+def cmd_ack_loss(a):
+    """Record explicit user approval on an `accepts_loss: true` decision."""
+    dp = decision_dir(a.epic, a.id) / "decision.json"
+    if not dp.exists():
+        die(f"no recorded decision {a.id}")
+    dec = read_json(dp)
+    if not dec.get("accepts_loss"):
+        die(f"{a.id} does not have accepts_loss=true")
+    dec["loss_acknowledged"] = now()
+    dec["loss_ack_note"] = a.note
+    write_json(dp, dec)
+    rewrite_decision_index(a.epic)
+    cid = append_user_context(
+        a.epic, f"Acknowledged accepted loss in {a.id}: {a.note}", source="ack-loss")
+    print(f"{a.id}: accepted loss acknowledged by user ({cid or 'recorded'}). "
+          "Re-run `decisions-doc --commit` and `report` before `deliver`.")
 
 
 def cmd_decisions(a):
@@ -2725,15 +3053,45 @@ def build_decisions_doc(epic_slug):
         lines += ["_No decisions were made by the decision-maker during this swarm._", ""]
         return "\n".join(lines)
 
+    loss_items = [x for x in idx if x.get("accepts_loss")]
+    if loss_items:
+        lines = lines[:-3] + [
+            "## ⚠️ Accepted Data Loss / Correctness Compromises (Review First)",
+            "",
+        ]
+        for lx in loss_items:
+            ldec = read_json(decision_dir(epic_slug, lx["decision_id"]) / "decision.json",
+                             default=lx)
+            la = ldec.get("loss_audit") or {}
+            ack = (f"Acknowledged by user (`{ldec['loss_acknowledged'][:16]}`): "
+                   f"\"{ldec.get('loss_ack_note', '')}\""
+                   if ldec.get("loss_acknowledged")
+                   else "**UNACKNOWLEDGED — blocks delivery until user approves or overrides**")
+            lines += [
+                f"### {lx['decision_id']}: {ldec.get('decision')}",
+                f"- **Status**: {ack}",
+                f"- **What is lost**: {la.get('what_is_lost', '-')}",
+                f"- **Trigger**: {la.get('trigger', '-')}",
+                "- **Fields & signals checked**:",
+            ]
+            for fc in la.get("fields_checked") or []:
+                lines.append(f"  - `{fc.get('source')}` — `{fc.get('field')}`: "
+                             f"{fc.get('why_insufficient')}")
+            lines.append("")
+        lines += ["## 2. Decision Summary", ""]
+
     lines += [
-        "| ID | When | Kind | Scope | Chosen option | Decision | Confidence | Explorers |",
-        "|---|---|---|---|---|---|---|---|",
+        "| ID | When | Kind | Scope | Chosen option | Source | Loss? | Decision | Confidence | Explorers |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for x in idx:
+        loss_cell = ("**YES (acked)**" if x.get("loss_acknowledged")
+                     else "**YES (UNACKED)**" if x.get("accepts_loss") else "no")
         lines.append(
             f"| {x['decision_id']} | {(x.get('recorded') or '')[:16]} | "
             f"`{x['kind']}` | `{cell(x.get('scope') or 'epic')}` | "
-            f"`{cell(x['chosen_option'])}` | {cell(x['decision'])} | "
+            f"`{cell(x['chosen_option'])}` | `{x.get('option_source', 'provided')}` | "
+            f"{loss_cell} | {cell(x['decision'])} | "
             f"{x.get('confidence', '-')} | {x.get('explorers_count', 0)} |")
 
     lines += ["", "## 3. Detailed Decisions (What & Why)", ""]
@@ -2762,7 +3120,11 @@ def build_decisions_doc(epic_slug):
         lines += [
             "#### Decision & Action",
             "",
-            f"- **Chosen option**: `{dec.get('chosen_option')}`",
+            f"- **Chosen option**: `{dec.get('chosen_option')}` "
+            f"(`{dec.get('option_source', 'provided')}`)"
+            + (f" · **Supersedes**: {', '.join(f'`{s}`' for s in dec['supersedes'])}"
+               if dec.get("supersedes") else ""),
+            f"- **Accepts data loss**: `{'true' if dec.get('accepts_loss') else 'false'}`",
             f"- **Decision**: {dec.get('decision')}",
             f"- **Actionable answer**: {dec.get('answer')}",
             "",
@@ -2894,6 +3256,126 @@ def release_decisions(epic, dry):
                                          "title": l["title"]}) + "\n")
 
 
+# ---------------------------------------------------------------- better-review
+
+def better_review_dir(epic):
+    return state_dir(epic) / "better-review"
+
+
+def validate_better_review(rec):
+    """Strict anti-noise validator for better-reviewer reports (shared with plan-swarm)."""
+    errs = []
+    verdict = rec.get("verdict")
+    if verdict not in ("clean", "findings"):
+        errs.append("verdict must be 'clean' or 'findings'")
+    if not isinstance(rec.get("summary"), str) or not rec["summary"].strip():
+        errs.append("summary must be a non-empty string")
+    findings = rec.get("findings")
+    if not isinstance(findings, list):
+        errs.append("findings must be a list")
+        return errs
+    if verdict == "clean" and findings:
+        errs.append("verdict 'clean' must have empty findings: []")
+    if verdict == "findings" and not findings:
+        errs.append("verdict 'findings' requires at least one qualifying finding")
+    for i, f in enumerate(findings):
+        tag = f"findings[{i}]"
+        if not isinstance(f, dict):
+            errs.append(f"{tag}: must be an object")
+            continue
+        if f.get("qualifying_reason") not in BETTER_QUALIFYING_REASONS:
+            errs.append(f"{tag}: qualifying_reason must be one of {BETTER_QUALIFYING_REASONS}")
+        for k in ("title", "where", "current_design", "better_decision", "tradeoffs"):
+            if not isinstance(f.get(k), str) or not f[k].strip():
+                errs.append(f"{tag}: {k} must be a non-empty string")
+        if not (f.get("plan_ref") or f.get("adr_section")):
+            errs.append(f"{tag}: plan_ref (or adr_section) is required")
+        if not isinstance(f.get("eliminates_loss"), bool):
+            errs.append(f"{tag}: eliminates_loss must be a boolean")
+        ev = f.get("evidence")
+        if not isinstance(ev, list) or not ev or not all(
+                isinstance(e, str) and ":" in e for e in ev):
+            errs.append(f"{tag}: evidence must be a non-empty list of concrete "
+                        "`path:line` citations")
+    return errs
+
+
+def cmd_better_review(a):
+    """Launch a fresh read-only better-reviewer session on the merged epic branch
+    with ONLY the code diff, ADR/plan, and direct user context."""
+    d = state_dir(a.epic)
+    epic = read_json(d / "epic.json")
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    if (bdir / "report.json").exists() and not a.again:
+        die(f"better-review already recorded ({bdir / 'report.json'}); pass --again to re-run")
+    ws = epic["workspace"]
+    base = epic.get("base_commit") or (epic.get("delivery") or {}).get("base_commit") or "HEAD~1"
+    assignment = (
+        f"Pre-delivery root-cause audit for epic `{a.epic}` ({epic.get('title') or a.epic}).\n\n"
+        f"- **Workspace**: `{ws}` (branch `{epic.get('branch')}`)\n"
+        f"- **Diff to audit**: `git -C {shlex.quote(ws)} diff {base}...HEAD`\n"
+        + (f"- **Accepted ADR**: `{Path(ws) / epic['adr']}`\n" if epic.get("adr") else "")
+        + f"- **Approved plan**: `{d / 'plan.json'}` · `{d / 'plan.md'}`\n\n"
+        + context_lines(a.epic, "the ADR and plan")
+        + "Inspect the merged diff and the surrounding struct/schema/protocol files it "
+          "touches. Report ONLY findings that meet the strict anti-noise gate; if none "
+          "qualify, record `\"verdict\": \"clean\"` with `\"findings\": []`.\n")
+    brief = write_brief(a.epic, "better-review", render("better-reviewer", a.epic, None, assignment))
+    out = start_role("better-reviewer", a.epic, f"{a.epic}: better-review",
+                     f"path:{ws}", a.dry_run, spec_file=brief)
+    write_json(bdir / "request.json", {
+        "epic": a.epic, "base_commit": base, "created": now(),
+        "dispatch": out.get("dispatch"), "task": out.get("task"),
+        "reviewer": out.get("harness"), "status": "open"})
+    print(json.dumps({"epic": a.epic, "better_review_dir": str(bdir), "launch": out}, indent=2))
+
+
+def cmd_better_record(a):
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    rec = read_json(a.file)
+    errs = validate_better_review(rec)
+    if errs:
+        die("; ".join(errs))
+    for i, f in enumerate(rec["findings"], 1):
+        f["id"] = f"BR-{i}"
+    rec.update({"epic": a.epic, "recorded": now(),
+                "reviewer": role_settings(load_config(), "better-reviewer")})
+    out_path = bdir / "report.json"
+    write_json(out_path, rec)
+    req_p = bdir / "request.json"
+    if req_p.exists():
+        req = read_json(req_p)
+        req.update(status="recorded", recorded_at=rec["recorded"])
+        write_json(req_p, req)
+    print(f"better-review recorded: {rec['verdict']} ({len(rec['findings'])} finding(s))")
+    if rec["findings"]:
+        print("coordinator next: launch one isolated `decide --kind design_issue` per "
+              "better-review finding before delivery")
+    else:
+        print("coordinator next: verdict is clean — proceed to `decisions-doc`, `report`, and `deliver`")
+    print("better-reviewer: report recorded. Send worker_done now, then stop")
+
+
+def release_better_review(epic, dry):
+    bdir = better_review_dir(epic)
+    if not (bdir / "report.json").exists() or dry:
+        return
+    log = state_dir(epic) / "releases.jsonl"
+    gone = {x["dispatch"] for x in load_jsonl(log)}
+    for l in launches_for(epic, f"{epic}: better-review"):
+        if l["dispatch"] in gone:
+            continue
+        w = orca(["orchestration", "worker-show", "--dispatch", l["dispatch"]], allow_fail=True)
+        if find_key(w, "stage") != "settled":
+            continue
+        if release(l, dry):
+            with open(log, "a") as fh:
+                fh.write(json.dumps({"at": now(), "dispatch": l["dispatch"],
+                                     "title": l["title"]}) + "\n")
+
+
 # ---------------------------------------------------------------- deliver
 
 def cmd_deliver(a):
@@ -2925,6 +3407,14 @@ def cmd_deliver(a):
         die(f"{dec_count} decision(s) made during this epic, but the full-context "
             "decision document is missing or stale on the epic branch. Run "
             f"`decisions-doc --epic {a.epic} --commit` first")
+    unacked_loss = unacked_loss_decisions(a.epic)
+    if unacked_loss:
+        ids = ", ".join(x["decision_id"] for x in unacked_loss)
+        die(f"decision(s) {ids} accept data loss (`accepts_loss: true`) and have not "
+            "been acknowledged by the user. Never pass accepted data loss along quietly "
+            "as a release note: show the user `loss_audit` (`decisions --id DEC-N`), "
+            f"then either supersede/fix it or run `ack-loss --epic {a.epic} --id DEC-N "
+            "--note \"...\"` and re-commit `decisions-doc`")
     if git("status", "--porcelain", cwd=ws) and not a.dry_run:
         die(f"epic workspace {ws} has uncommitted changes")
     eb, target, remote = dl["epic_branch"], dl["target"], dl.get("remote")
@@ -3094,8 +3584,9 @@ def cmd_cleanup(a):
             print(f"planner ({l.get('role')}): cleanup")
             release(l, a.dry_run)
         for l in (launches_for(epic, f"{epic}: decision ")
-                  + launches_for(epic, f"{epic}/DEC-")):
-            print(f"decision session ({l.get('role')}): cleanup")
+                  + launches_for(epic, f"{epic}/DEC-")
+                  + launches_for(epic, f"{epic}: better-review")):
+            print(f"decision/audit session ({l.get('role')}): cleanup")
             release(l, a.dry_run)
     kept = []
     for fid in fids:
@@ -3193,6 +3684,10 @@ def cmd_report(a):
                                f"({x.get('file', '')}; plan {x.get('plan_ref', '-')})")
                 for g in r.get("plan_gaps") or []:
                     det.append(f"- [plan gap] {fmt_gap(g)}")
+                for fl in r.get("root_cause_flaws") or []:
+                    det.append(f"- [root-cause plan flaw] {fl.get('plan_ref')}: "
+                               f"{fl.get('flaw')} -> `{fl.get('existing_mechanism')}` "
+                               f"({fl.get('where')}; evidence: {fl.get('evidence')})")
                 for x in r.get("dropped") or []:
                     det.append(f"- [dropped as over-design] {x.get('summary', '')} "
                                f"({x.get('why', '')})")
@@ -3240,10 +3735,44 @@ def cmd_report(a):
     decisions_md_path.write_text(build_decisions_doc(a.epic))
     dec_idx = load_decision_index(a.epic)
     ddoc = epic.get("decisions_doc") or {}
+    loss_decs = [x for x in dec_idx if x.get("accepts_loss")]
+    loss_sec = []
+    if loss_decs:
+        loss_rows = [
+            f"| {x['decision_id']} | `{cell(x.get('scope') or 'epic')}` | "
+            f"{cell((x.get('loss_audit') or {}).get('what_is_lost', '-'))} | "
+            f"{len((x.get('loss_audit') or {}).get('fields_checked') or [])} field(s) | "
+            f"{'acknowledged: ' + cell(x.get('loss_ack_note')) if x.get('loss_acknowledged') else '**UNACKNOWLEDGED (blocks deliver)**'} |"
+            for x in loss_decs]
+        loss_sec = [
+            "## ⚠️ Accepted Data Loss / Correctness Compromises",
+            "",
+            "| ID | Scope | What is lost | Fields audited | User confirmation |",
+            "|---|---|---|---|---|",
+            *loss_rows,
+            "",
+        ]
+    br = read_json(better_review_dir(a.epic) / "report.json", default={})
+    br_sec = []
+    if br:
+        br_sec = [
+            "## Pre-delivery better-decision audit",
+            "",
+            f"Verdict: **{br.get('verdict')}** ({len(br.get('findings') or [])} finding(s)). "
+            f"{br.get('summary', '')}",
+            "",
+        ]
+        for bf in br.get("findings") or []:
+            br_sec.append(f"- **{bf.get('id')} ({bf.get('qualifying_reason')})** "
+                          f"`{bf.get('where')}`: {bf.get('title')} — {bf.get('better_decision')}"
+                          + (f" (settled by `{bf['decision_id']}`)" if bf.get("decision_id") else ""))
+        if br.get("findings"):
+            br_sec.append("")
     if dec_idx:
         dec_rows = [
             f"| {x['decision_id']} | `{x['kind']}` | `{cell(x.get('scope') or 'epic')}` | "
-            f"`{cell(x['chosen_option'])}` | {cell(x['decision'])} | "
+            f"`{cell(x['chosen_option'])}` (`{x.get('option_source', 'provided')}`) | "
+            f"{'**YES**' if x.get('accepts_loss') else 'no'} | {cell(x['decision'])} | "
             f"{x.get('confidence', '-')} | {x.get('explorers_count', 0)} |"
             for x in dec_idx]
         doc_link = (f"`{ddoc['path']}` (commit `{(ddoc.get('commit') or '')[:10]}`)"
@@ -3255,8 +3784,8 @@ def cmd_report(a):
             f"primary facts. Full context document (work items, rationale, cited facts, "
             f"rejected alternatives, explorer evidence): {doc_link}.",
             "",
-            "| ID | Kind | Scope | Chosen | Decision | Confidence | Explorers |",
-            "|---|---|---|---|---|---|---|",
+            "| ID | Kind | Scope | Chosen | Loss? | Decision | Confidence | Explorers |",
+            "|---|---|---|---|---|---|---|---|",
             *dec_rows,
             "",
         ]
@@ -3281,7 +3810,7 @@ def cmd_report(a):
              "**Trust**: *high* = passed the first review, no gaps, and the reviewer ran "
              "on a different harness or model than the implementor; *medium* = passed, "
              "but after rework, with gaps, after the coordinator stepped in, or with a same-model reviewer; *low* = did not "
-             "pass review; *-* = not reviewed yet.", "", *integ, *dec_sec, *know_sec,
+             "pass review; *-* = not reviewed yet.", "", *loss_sec, *br_sec, *integ, *dec_sec, *know_sec,
              "## Per feature", "", *details]
     out = d / "report.md"
     out.write_text("\n".join(lines))
@@ -3389,6 +3918,9 @@ def main():
     c = cmd("decision-record", cmd_decision_record)
     c.add_argument("--id", required=True, help="decision id, e.g. DEC-1")
     c.add_argument("--file", required=True, help="JSON decision file")
+    c = cmd("ack-loss", cmd_ack_loss)
+    c.add_argument("--id", required=True, help="decision id with accepts_loss=true, e.g. DEC-2")
+    c.add_argument("--note", required=True, help="user's explicit confirmation note")
     c = cmd("decisions", cmd_decisions)
     c.add_argument("--id", help="print full JSON of one decision (e.g. DEC-1)")
     c.add_argument("--pending", action="store_true", help="only open decisions")
@@ -3398,6 +3930,10 @@ def main():
                    help="copy to docs/decisions/<epic>.md and commit on the epic branch")
     c.add_argument("--out", help="repo-relative path for --commit (default: docs/decisions/<epic>.md)")
     c.add_argument("--print", action="store_true", help="print the generated document")
+    c = cmd("better-review", cmd_better_review, dry=True)
+    c.add_argument("--again", action="store_true", help="re-run after fixes")
+    c = cmd("better-record", cmd_better_record)
+    c.add_argument("--file", required=True, help="JSON audit file from better-reviewer")
     c = cmd("rework", cmd_rework, feature=True, dry=True)
     c.add_argument("--drop", type=int, action="append", default=[],
                    help="1-based number of a finding that asks for more than the "

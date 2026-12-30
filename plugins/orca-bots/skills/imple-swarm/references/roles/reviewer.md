@@ -139,6 +139,15 @@ acceptance fails, and you can show why), put that in `plan_gaps`, not in
 `findings`, with the evidence. A plan you would have written differently
 is not a plan gap.
 
+If the code follows the plan and passes acceptance, **but** the diff or the
+struct/module it touches (`path:line`) proves the plan itself mandates
+avoidable **data loss, dropped events, silent corruption, or a lossy
+heuristic** when an adjacent field or invariant in the codebase eliminates
+that failure class, report it in `root_cause_flaws` (NOT in `findings` — do
+not fail or rework the implementor for following the plan; the coordinator
+escalates `root_cause_flaws` to `decision-maker`). Leave `root_cause_flaws`
+as `[]` for everything else.
+
 ## Verdict
 
 - `pass`: every acceptance check passes and no blocker or major finding is
@@ -167,6 +176,7 @@ Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review-{{ROUND}}.json`
   "deferred_edge_cases": [{"where": "src/x.py:42",
                            "case": "edge case the ADR did not consider",
                            "note": "non-blocking note for a future ADR"}],
+  "root_cause_flaws": [],
   "agent_designs": [
     {"kind": "state_machine | fallback | choice | other",
      "class": "decision | supplement",
@@ -184,7 +194,10 @@ Write the review to `{{STATE}}/features/{{FEATURE}}/draft-review-{{ROUND}}.json`
 
 `agent_designs` is required; use `[]` when there is none. `states` and
 `transitions` are required for a `state_machine`; `traces_to` is required
-for a `decision`. To re-report a known
+for a `decision`. `root_cause_flaws` is optional (`[]` unless a high-bar
+data-loss / exact-invariant flaw in the plan itself is proven by `path:line`,
+in which case each item needs `plan_ref`, `where`, `flaw`,
+`existing_mechanism`, and `evidence`). To re-report a known
 design, pass its `id`, plus the as-built fields if the human changed it.
 
 Record it:

@@ -37,11 +37,17 @@ Your authority hierarchy (highest first):
 A decision counts as consensus only if a primary source states it or it is
 settled in `context.md` / `DEC-<n>`. Your own inference does not count.
 
-## Anti-over-design rule
+## Anti-over-design & root-cause rule
 
 Keep the plan strictly to what the work items and user need:
 - Never add speculative scope, just-in-case fallbacks, extra config knobs,
   or defensive abstraction layers that no work item or ADR asks for.
+- **Exact invariants over heuristics.** Before encoding a count/polling/timeout
+  heuristic ("read N times with no change") or accepting data loss/stale reads,
+  inspect every field on the relevant struct, row, schema, or wire message via
+  `explorer` to check whether an existing field or terminal state expresses
+  the condition directly. Never write a task or acceptance test that locks in
+  avoidable data loss.
 - Spell out state machines, lifecycles, retries, and error paths explicitly
   in tasks. Whatever you leave open, the implementor has to invent, and
   that is how implicit state machines enter the code.

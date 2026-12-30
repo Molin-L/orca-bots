@@ -1,6 +1,6 @@
 ---
 name: plan-swarm
-description: ADR-first planning on Orca (orca.dev) with an autonomous decision-maker for bulk human review. You align on the user's need, draft an ADR in docs/adr/, and get one draft approval. Exploration rounds then run autonomously without interrupting the user — parallel explorers verify facts, an independent challenger finds open decisions and simpler ways, and a script-prompted decision-maker (from GitLab work items, findings, and decision history) settles each decision with tradeoffs and non-selected options. Once converged, you present one full design review document so the user can accept or bulk-override decisions in a single sitting, then hand off a validated plan to imple-swarm. Config lives in ~/.config/molin-orca-plugins/plan-swarm.json. Use when the user says "plan-swarm", "/plan-swarm", "draft an ADR", or "plan this before we build it". Do NOT use for implementing (use imple-swarm), quick code questions, or outside Orca.
+description: ADR-first planning on Orca (orca.dev) with an autonomous decision-maker and single bulk human review. Align on the need, draft an ADR in docs/adr/, and get one draft approval. Autonomous rounds then verify codebase facts via parallel explorers, challenge open decisions and root causes, and settle decisions in bounded/loss-isolated decision-maker batches (with option synthesis and exhaustive field audits before any data loss). At convergence, a fresh better-reviewer audits only the finished ADR and code for root-cause upgrades before you present one bulk design review to accept or override and hand off to imple-swarm. Use when the user says "plan-swarm", "/plan-swarm", "draft an ADR", or "plan this before we build it". Do NOT use for implementing (use imple-swarm), quick code questions, or outside Orca.
 ---
 
 # plan-swarm: coordinator
@@ -18,12 +18,16 @@ bulk-override in one sitting.
 you ⇄ user: need (+ GitLab work items) → draft ADR → [draft approved]
   └─ round r (autonomous — zero mid-exploration interruptions):
        explorer × area (parallel, read-only)   → findings with evidence
-       challenger ×1 (independent model)       → open decisions + better ways
-       decision-maker ×1 (fact-only prompt)    → JSON decisions + non-selected options + tradeoffs
+       challenger ×1 (independent model)       → open decisions (tags risk_of_loss) + root-cause ways
+       decision-maker × batches (≤5/batch;     → JSON decisions + option synthesis + loss_audit
+         risk_of_loss isolated 1-per-session)
        you: fold findings + decisions into ADR → close-round → next round
   stop: converged (0 new decision findings, challenger converged, 0 open questions) or max_rounds
-you ⇄ user (ONE bulk review): ADR + design-review.md (all DEC-n, non-selected options, tradeoffs)
-       → Accept (commits ADR + docs/decisions/<epic>-plan.md), or bulk overrides in one reply
+  └─ final fresh audit (autonomous):
+       better-reviewer ×1 (reads ONLY converged ADR + context.md + code) → clean | root-cause findings
+       if findings: decision-maker ×1 per finding (--from-better-review) → fold upgrades into ADR
+you ⇄ user (ONE bulk review): ADR + design-review.md (accepted-loss alerts FIRST, all DEC-n, tradeoffs)
+       → Accept (commits ADR + docs/decisions/<epic>-plan.md), or bulk overrides / ack-loss in one reply
   end: ADR Accepted · bulk review doc committed · imple-swarm plan handed off
 ```
 
@@ -78,7 +82,7 @@ use heredocs.
 1. Run `PSWARM doctor` and fix every FAIL.
 2. Run `PSWARM config show` (or `config init` if there is no config yet).
    Show the user the role table (coordinator, explorer, challenger,
-   decision-maker).
+   decision-maker, better-reviewer).
 
 ## 1. Intake and draft (the upfront alignment)
 
@@ -168,17 +172,26 @@ choices.
      skip step 4 and go straight to step 5 (`close-round --open-questions 0`).
    - Otherwise, launch the independent **`decision-maker`**:
      `PSWARM decide --epic <slug>`
-     The script automatically assembles a fact-only prompt from GitLab work
-     items, `context.md`, prior Decision History, all decision-relevant
-     explorer findings of this round, and `challenge.json`'s open decisions
-     and alternatives (never coordinator chat!). `decision-maker` may emit
-     targeted read-only `sub-explore` workers on its own sub-Run if needed,
-     then records a validated JSON batch of `DEC-<n>` decisions (each with
-     selected option, non-selected options with pros/cons/why rejected,
-     explicit tradeoffs, and cited facts). End your turn.
-4. When `decision-maker` reports done, inspect `PSWARM decisions --epic
-   <slug>` (and `--id DEC-<n>` for full JSON) and **fold the round into the
-   ADR**:
+     The script automatically assembles fact-only prompt(s) from GitLab work
+     items, `context.md`, prior Decision History, round explorer findings, and
+     `challenge.json` (never coordinator chat!):
+     - **Sharded for focus**: caps each session at `limits.max_decisions_per_batch`
+       (default `5`) so decisions are never rubber-stamped in 20–30 item batches.
+     - **Loss-isolated**: every `risk_of_loss: true` decision gets its **own
+       dedicated 1-decision session** (`R<r>-L<n>`), and `decision-record`
+       forbids accepting data loss inside a multi-decision batch or without
+       exhaustively auditing every field on the relevant struct/row/protocol
+       (`loss_audit.fields_checked`).
+     - **Option synthesis**: `decision-maker` treats challenger options as
+       candidate framings, may emit targeted read-only `sub-explore` workers,
+       and synthesizes its own option (`option_source: "synthesized"`) or
+       supersedes an earlier heuristic (`supersedes: ["DEC-k"]`) whenever an
+       exact field or invariant removes the failure class.
+     End your turn.
+4. On wake, check `PSWARM round-status --epic <slug>` until **every** batch
+   launched for this round has status `decided`. Then inspect
+   `PSWARM decisions --epic <slug>` (and `--id DEC-<n>` for full JSON) and
+   **fold the round into the ADR**:
    - `confirms`: move to Facts with evidence and drop *(unverified)*.
    - `contradicts`, `new_fact`, `risk`, `alternative`, and challenger
      `open_decisions`: fold the `decision-maker`'s concrete `DEC-<n>`
@@ -194,38 +207,64 @@ choices.
    sub-explorers) and reports whether planning **converged**.
 6. If not converged and below `limits.max_rounds`, immediately plan the
    next round's areas and run `PSWARM explore` — **do not stop to ask the
-   user**. Once converged (or at `limits.max_rounds`), `close-round`
-   automatically builds `<state>/design-review.md` and stops for the user's
-   single bulk review.
+   user**.
+7. **Final fresh "better decision" audit (autonomous, right at convergence or `max_rounds`)**:
+   - Run `PSWARM better-review --epic <slug>` and end your turn.
+   - A fresh read-only `better-reviewer` reads **only** the finished ADR,
+     `context.md`, and the actual codebase (zero round history or `DEC-n`
+     rationales) and asks whether an existing field, invariant, or mechanism
+     removes a root cause or eliminates a whole class of failure. A strict
+     anti-noise gate ensures `"verdict": "clean"` (`findings: []`) unless
+     concrete `path:line` evidence proves a root-cause upgrade.
+   - If `better-review` reports `verdict: "findings"`, run
+     `PSWARM decide --epic <slug> --from-better-review` (launches **one
+     isolated 1-decision session per finding**) and end your turn. When
+     decided, fold any adopted upgrades into the ADR.
+   - Once `better-review` is `clean` (or its findings are decided and folded
+     into the ADR), proceed to the user's single bulk review.
 
 ## 3. Single bulk human review & accept
 
-This is the one comprehensive review point after autonomous rounds finish.
+This is the one comprehensive review point after autonomous rounds and the
+final `better-review` audit finish.
 
 1. Run `PSWARM review-doc --epic <slug> --print` (also saved at
    `<state>/design-review.md`). It presents:
+   - **⚠️ Accepted Data Loss / Correctness Compromises (if any) at the very
+     top**, with what is lost, trigger condition, and the full
+     `fields_checked` proof table (`path:line`)
+   - Final `better-review` audit verdict and any root-cause upgrades
    - Work items & primary context
-   - Quick-scan Decision Index (`DEC-1..DEC-N`)
+   - Quick-scan Decision Index (`DEC-1..DEC-N`, including `option_source` and
+     `supersedes`)
    - For every decision: selected option, concrete spec, **tradeoffs &
      considerations**, full **non-selected options** table (pros, cons, why
      rejected), primary facts cited, confidence, reversibility, and
      assumptions.
 2. Present a clear ELI5 overview of the final ADR and the bulk design
-   review document to the user. Highlight any **low-confidence** or
-   **hard-to-reverse** decisions first, and give the paths to both the ADR
-   and `<state>/design-review.md`.
+   review document to the user:
+   - **Show any `accepts_loss: true` decision FIRST** (even if medium/high
+     confidence!) with its field-audit table — never let data loss pass
+     quietly.
+   - Then highlight any **low-confidence** or **hard-to-reverse** decisions,
+     and give the paths to both the ADR and `<state>/design-review.md`.
 3. Ask once with options:
    - **Accept all (Recommended)**
    - **Bulk review / override** (the user lists only the `DEC-<n>` IDs they
      want to change in one reply, e.g. `DEC-2: switch to Option B because …;
      DEC-5: …; accept the rest`)
    - **Another round** (notes under "Other")
-4. **If the user sends bulk overrides**:
+4. **If the user sends bulk overrides (or confirms an accepted-loss decision)**:
    - For each overridden `DEC-<n>`, run:
      `PSWARM override --epic <slug> --id DEC-<n> --option "<chosen>" --decision "<updated spec>" --note "<user's words>"`
      This records the user override while preserving the original
      `decision-maker` rationale, appends a `C<n>` entry to `context.md` so
      nothing ever reverses it, and refreshes `design-review.md`.
+   - For any `accepts_loss: true` decision the user explicitly chooses to
+     keep as-is, record their confirmation with:
+     `PSWARM ack-loss --epic <slug> --id DEC-<n> --note "<user's words>"`
+     (`accept` refuses while any active `accepts_loss: true` decision is
+     neither overridden nor acknowledged).
    - Update the affected sections of the ADR (Decision, Options, Decision
      log noting `user override of DEC-<n>`).
    - If an override changes architecture in a way that introduces unverified
@@ -278,5 +317,9 @@ This is the one comprehensive review point after autonomous rounds finish.
 - **Ask with options, not typed keywords**, using your harness's structured
   question tool (`AskUserQuestion` in Claude Code; `question`/`questionnaire`
   in pi), recommendation first marked "(Recommended)".
-- Explorers, challenger, and decision-maker never edit the repo.
+- Explorers, challenger, decision-maker, and better-reviewer never edit the repo.
+- Never let a decision accept data loss quietly: loss-sensitive choices run in
+  isolated 1-decision sessions, must enumerate every available struct/protocol
+  field in `loss_audit.fields_checked`, and are shown to the user first before
+  `accept`.
 - Do not start implementation. Hand off to imple-swarm.

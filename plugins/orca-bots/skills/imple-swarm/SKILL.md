@@ -1,6 +1,6 @@
 ---
 name: imple-swarm
-description: Run an implementation swarm in Orca (orca.dev). You coordinate and write no code. A planner builds a phased, parallel plan approved at an Orca gate; an independent decision-maker (prompted by script from GitLab work items, read-only explorer subagents, and decision history) takes over in-swarm user decisions in JSON; one implementor per feature builds in its own worktree; reviewers check against the plan in up to 3 rounds; you merge each phase, commit a full-context decision doc, and produce a trust report. Uses Orca's `orchestration` and `orca-cli` skills; role harnesses/models come from ~/.config/molin-orca-plugins/imple-swarm.json. Use when the user says "imple-swarm", "/imple-swarm", "swarm this epic", or wants to plan and build a multi-feature change across parallel Orca agents. Do NOT use for a small single change, one Orca worker (use `orchestration`), or outside Orca.
+description: Run an implementation swarm in Orca (orca.dev). You coordinate and write no code. A planner builds a phased, parallel plan approved at an Orca gate; an independent decision-maker (prompted by script from GitLab work items, read-only explorer subagents, and decision history, with open option synthesis and a hard data-loss audit gate) takes over in-swarm decisions in JSON; one implementor per feature builds in its own worktree; reviewers check against the plan in up to 3 rounds; a fresh pre-delivery better-reviewer audits the merged diff + ADR for root-cause upgrades before you commit the full-context decision doc and trust report. Use when the user says "imple-swarm", "/imple-swarm", "swarm this epic", or wants to build a multi-feature change across parallel Orca agents. Do NOT use for a small single change, one Orca worker (use `orchestration`), or outside Orca.
 ---
 
 # imple-swarm: coordinator
@@ -15,12 +15,13 @@ build it (below).
 
 ```
 coordinator (you)              one Orca Run, one task graph
- ├─ planner        ×1          fact-only prompt (same view as decision-maker) → plan.json
- │   └─ explorer   ×area       read-only fact-finding subagents spawned by planner
- ├─ decision-maker ×decision   fresh, fact-only JSON decisions (takes over in-swarm user decisions)
- │   └─ explorer   ×area       read-only fact-finding subagents spawned by decision-maker
- ├─ implementor    ×feature    own worktree + branch; plan only; reports gaps
- └─ reviewer       ×round      ≤ 3 rounds per feature; pass | changes_requested | fail
+ ├─ planner         ×1         fact-only prompt (same view as decision-maker) → plan.json
+ │   └─ explorer    ×area      read-only fact-finding subagents spawned by planner
+ ├─ decision-maker  ×decision  fresh, fact-only JSON decisions (synthesizes options; gates loss)
+ │   └─ explorer    ×area      read-only fact-finding subagents spawned by decision-maker
+ ├─ implementor     ×feature   own worktree + branch; plan only; reports gaps
+ ├─ reviewer        ×round     ≤ 3 rounds per feature; pass | changes_requested | fail
+ └─ better-reviewer ×1         fresh pre-delivery audit on merged diff + ADR (root-cause upgrades)
 ```
 
 This skill sets the swarm's rules. Orca's **`orchestration`** skill
@@ -48,6 +49,11 @@ describing the code, and every plan after that rests on guesses. So:
   - a **clarification**: a plan statement reads two ways (quoted)
   - a **fact**: the code or environment contradicts the plan, or the plan
     cannot meet its acceptance, with evidence (paths, command output)
+  - a **`root_cause_flaws` escalation** (reviewer only, non-blocking to the
+    implementor): concrete `path:line` evidence in touched code proving the
+    plan itself mandates avoidable data loss or a lossy heuristic where an
+    adjacent field/invariant eliminates the failure class — route this to
+    `SWARM decide --kind design_issue`, never into speculative rework
 - **Filter everything else out.** Before you relay a question, send a
   rework, or invoke the decision-maker, check each item:
   - a design question, a "should we also handle …", an option the plan
@@ -202,14 +208,30 @@ plan approval gate (Section 2), and final `deliver` / push (Section 4).
      `designs.json` / `gaps.jsonl` / `review-N.json` plus raw evidence.
    **Never put your own opinions, guesses, or agent summaries into
    `--evidence-file`** — pass only raw verifiable facts (quotes, paths,
-   command outputs).
+   command outputs). Also note: any `--options` you pass (for example from a
+   planner's `ask`) are treated by `decision-maker` as **candidate framings,
+   NOT a closed menu** — it is instructed to inspect struct/schema/protocol
+   fields and synthesize its own option (`option_source: "synthesized"`) or
+   supersede a prior heuristic (`supersedes: ["DEC-k"]`) whenever an exact
+   field or invariant removes the root cause.
 3. The `decision-maker` investigates (emitting read-only `explorer`
    subagents onto its own sub-Run when it needs repository facts), then
    records a validated JSON decision (`decisions/DEC-<n>/decision.json`)
    and reports `worker_done`.
+   - **Hard gate against quiet data loss**: `decision-record` requires
+     `accepts_loss: true | false`. Setting `accepts_loss: true` is refused
+     unless `loss_audit` enumerates **every** field/signal on the relevant
+     structs/messages (`path:line`) and proves why none can prevent the loss.
+     Any `accepts_loss: true` decision **blocks `SWARM deliver`** until you
+     show `loss_audit` to the user and either fix/supersede it or record
+     explicit user confirmation via `SWARM ack-loss --epic <slug> --id DEC-<n>
+     --note "<user's words>"`. **Never pass accepted data loss along quietly
+     as a "know before release" note on a PR/MR.**
 4. On wake, read `SWARM decisions --epic <slug> --id <DEC-ID>` and apply
    the JSON decision's `chosen_option` and `answer`. For `agent_design`,
-   `decision-record` auto-applies the answer to `<F>.<D>` automatically.
+   `decision-record` auto-applies the answer to `<F>.<D>` automatically. If
+   `accepts_loss` is `true`, stop and surface the `loss_audit` to the user
+   before delivery.
 5. At swarm end, run `SWARM decisions-doc --epic <slug> --commit` to write
    the full-context decision document (`<state>/decisions.md` and committed
    `docs/decisions/<epic>.md`) recording every decision made and why.
@@ -325,12 +347,13 @@ Handle each wake by what woke you:
 | Wake | Action |
 |---|---|
 | implementor reports done | `SWARM launch reviewer --epic <slug> --feature <F>`. It refuses when nothing was committed since the last round: check that the implementor committed, or, if it disputes a finding, add `--again --spec-file <its argument>` |
-| reviewer reports done | read what `review` printed (it is in `SWARM status`) |
+| reviewer reports done | read what `review` printed (it is in `SWARM status`). If `review` also printed `ROOT-CAUSE PLAN FLAW(S)`, launch `SWARM decide --epic <slug> --kind design_issue --feature <F> --question "..."` to evaluate replacing the lossy heuristic/flaw |
 | ↳ `passed` | nothing; it merges with its phase |
 | ↳ `awaiting_decision` | the code passed, but the reviewer found **agent-added design** that needs a decision: settle each with `SWARM decide --kind agent_design` (see "Agent-added design" below) |
 | ↳ `changes_requested` | read the findings first (`review` already refused any with no plan or fact basis). Settle any pending decisions via `decision-maker` (below), then run `SWARM rework --epic <slug> --feature <F>`, adding `--drop <n> --why "<plan ref>: the plan does not ask for this"` for each finding that asks for more than the plan (including an edge case the ADR did not consider, even if labeled `basis: "fact"`). It strikes those (the report lists them), passes the feature if nothing blocking is left, and otherwise sends the remaining findings and design decisions to the same implementor; review again when it reports. If `attention` lists the feature, step in: add `--direction <file> --plan-ref <ref>` |
 | ↳ `review_failed` | first check whether the blocking finding(s) are out-of-scope edge cases the ADR did not consider: if so, drop them with `SWARM rework --epic <slug> --feature <F> --drop <n> --why "<plan ref>: not in the ADR"`, which passes the feature if nothing blocking remains. Otherwise step in (above): if you can see what will fix it, `steer … --extra-round`; otherwise, or if you already stepped in, launch `SWARM decide --epic <slug> --kind review_failure --feature <F>` and apply its decision (`re-plan`, `feature-status --status accepted`, or `--status abandoned`) |
-| decision-maker reports done | inspect `SWARM decisions --epic <slug> --id <DEC-ID>`. For `agent_design`, the answer was already auto-applied (if the feature moved to `changes_requested`, run `rework`; if `passed`, it merges with its phase). For `planner_question` / `gap` / `review_failure` / merge issues, apply `chosen_option` and `answer` immediately |
+| decision-maker reports done | inspect `SWARM decisions --epic <slug> --id <DEC-ID>`. If `accepts_loss` is `true`, bring `loss_audit` to the user (do not bury it as a release note). For `agent_design`, the answer was already auto-applied (if the feature moved to `changes_requested`, run `rework`; if `passed`, it merges with its phase). For `planner_question` / `gap` / `review_failure` / `design_issue` / merge issues, apply `chosen_option` and `answer` immediately |
+| better-reviewer reports done | inspect `<state>/better-review/report.json`. If `verdict` is `clean`, proceed to Section 4 (`decisions-doc`, `report`, `deliver`). If `findings`, launch one `SWARM decide --epic <slug> --kind design_issue` per finding (and run planner/fix feature if `impact.plan_change` is true) |
 | implementor `ask` | a clarification or fact: see "Gaps" below. **Advice** ("Advice: …", stuck on how to build it): step in (above) and answer with `SWARM steer … --reply-to <message id>` |
 | escalation / worker lost | follow the `orchestration` skill; never retry on silence alone. Replace a reviewer that is really lost with `SWARM launch reviewer … --again` |
 | any wake | also run `SWARM attention --epic <slug>` and step in on what it lists (above); glance at `SWARM health --epic <slug>` and the drift checks; raise anything new. Then end your turn |
@@ -442,16 +465,33 @@ about it.
   unmerged_feature --phase <P> --question "..." --options '["proceed-without","wait"]'`,
   then run `merge` again with `--accept-unmerged` if it decides to proceed.
 
-## 4. Report
+## 4. Pre-delivery audit, report, and delivery
 
-After the last phase:
+After the last phase merges and passes integration check:
 
-1. Run `SWARM decisions-doc --epic <slug> --commit` to generate the
+1. **Run the fresh better-decision audit**:
+   `SWARM better-review --epic <slug>` and end your turn.
+   A fresh read-only `better-reviewer` reads **only** the merged epic diff
+   (`git diff <base>...HEAD`), the ADR/plan, and `context.md` — asking whether
+   an existing field, invariant, or mechanism in the codebase removes a root
+   cause or eliminates a whole class of failure (with a strict anti-noise gate
+   so `"verdict": "clean"` is the expected default). If it records qualifying
+   findings, evaluate each via `SWARM decide --epic <slug> --kind design_issue`
+   (and build any approved fix feature) before moving on.
+2. **Confirm no unacknowledged data loss remains**:
+   If any decision recorded `accepts_loss: true`, show its `loss_audit`
+   (`SWARM decisions --epic <slug> --id DEC-<n>`) to the user first — **never
+   pass data loss or a correctness hole along as a "know before release"
+   note**. Either fix/supersede it or record the user's explicit approval with
+   `SWARM ack-loss --epic <slug> --id DEC-<n> --note "<user's words>"`
+   (`deliver` refuses otherwise).
+3. Run `SWARM decisions-doc --epic <slug> --commit` to generate the
    full-context decision document (`<state>/decisions.md`) and commit
    `docs/decisions/<epic>.md` on the epic branch (recording every decision
-   made, why, cited facts, work items, and explorer evidence). `deliver`
-   requires this whenever any decision was recorded.
-2. Run `SWARM report --epic <slug> --print` and show the table. Then give a
+   made, why, option source, loss audits, cited facts, work items, and
+   explorer evidence). `deliver` requires this whenever any decision was
+   recorded.
+4. Run `SWARM report --epic <slug> --print` and show the table. Then give a
    short reading of it:
 
 - which features the user can trust: passed the first round, with an
@@ -524,9 +564,11 @@ The planner's session is released when the plan is approved.
   no such tool, ask with a short numbered list the user can answer by
   number.
 - The human stops are init delivery target/method, plan approval (Section 2),
-  and final delivery/push (Section 4). All in-swarm design and runtime
-  decisions (planner questions, agent-added designs, architecture gaps,
-  review failures, merge conflicts, integration failures, unmerged features)
-  go to `decision-maker` via `SWARM decide`.
+  explicit confirmation of any `accepts_loss: true` compromise (`ack-loss`,
+  never passed quietly as a release note), and final delivery/push (Section 4).
+  All other in-swarm design and runtime decisions (planner questions,
+  agent-added designs, architecture gaps, review failures, root-cause flaws,
+  merge conflicts, integration failures, unmerged features) go to
+  `decision-maker` via `SWARM decide`.
 - If a `SWARM` or `orca` command fails, show its output and follow it. Do
   not retry with other flags.

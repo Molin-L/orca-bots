@@ -60,8 +60,12 @@ def render_decision_history_md(state_dir, exclude_id=None):
         for d in plan_hist:
             by = d.get("decided_by", "decision-maker")
             tag = " **[OVERRIDDEN BY USER]**" if by == "user" else ""
+            if d.get("accepts_loss"):
+                tag += " **[ACCEPTS LOSS]**"
+            sup = (f" _(supersedes {', '.join(d['supersedes'])})_"
+                   if d.get("supersedes") else "")
             lines += [
-                f"- **{d.get('decision_id')} ({d.get('topic')})** [{d.get('kind')}]{tag}: "
+                f"- **{d.get('decision_id')} ({d.get('topic')})** [{d.get('kind')}]{tag}{sup}: "
                 f"selected `{d.get('chosen_option')}` — {d.get('decision')}",
                 f"  - Why/tradeoffs: {d.get('tradeoffs') or d.get('rationale')}",
             ]
@@ -70,12 +74,17 @@ def render_decision_history_md(state_dir, exclude_id=None):
         lines.append("")
     for d in prior:
         did = d.get("decision_id")
+        loss_tag = " **[ACCEPTS LOSS]**" if d.get("accepts_loss") else ""
+        sup = (f" · Supersedes: `{', '.join(d['supersedes'])}`"
+               if d.get("supersedes") else "")
+        src_tag = (f", `{d['option_source']}`" if d.get("option_source") else "")
         lines += [
-            f"### {did} [{d.get('kind')}] ({(d.get('recorded') or '')[:16]})",
+            f"### {did} [{d.get('kind')}]{loss_tag} ({(d.get('recorded') or '')[:16]})",
             f"- Scope: `{d.get('scope') or d.get('feature') or d.get('phase') or 'epic'}`"
-            + (f" · Plan ref: `{d['plan_ref']}`" if d.get("plan_ref") else ""),
+            + (f" · Plan ref: `{d['plan_ref']}`" if d.get("plan_ref") else "")
+            + sup,
             f"- Question: {d.get('question')}",
-            f"- Decision: **{d.get('decision')}** (chosen option: `{d.get('chosen_option')}`)",
+            f"- Decision: **{d.get('decision')}** (chosen option: `{d.get('chosen_option')}`{src_tag})",
             f"- Answer applied: {d.get('answer')}",
             f"- Rationale: {d.get('rationale')}",
         ]
@@ -193,7 +202,20 @@ def render_decision_request_md(req):
     ]
     opts = req.get("options") or []
     if opts:
-        lines += ["### Options", ""] + [f"- `{o}`" for o in opts] + [""]
+        if req.get("kind") == "agent_design":
+            lines += [
+                "### Options (`agent_design` action; if `change`, specify your synthesized design in `answer`)",
+                "",
+            ] + [f"- `{o}`" for o in opts] + [""]
+        else:
+            lines += [
+                "### Candidate options (framing from caller — NOT a closed menu)",
+                "",
+                "_If every option below relies on a lossy heuristic or accepts avoidable "
+                "loss/races, inspect the relevant struct/schema/protocol fields and "
+                "synthesize a better option (`\"option_source\": \"synthesized\"`)._",
+                "",
+            ] + [f"- `{o}`" for o in opts] + [""]
     if req.get("auto_facts"):
         lines += [
             "### Structured artifact facts (extracted directly by script)",

@@ -25,20 +25,41 @@ Your authority hierarchy (highest first):
 1. **Direct user statements** in `context.md` (`C<n>` entries) and the
    **GitLab work items** (epics, issues, MRs, discussion notes).
 2. **Prior recorded decisions** in the Decision History (`DEC-<n>`): stay
-   consistent with them unless new primary evidence proves a contradiction,
-   in which case state explicitly which prior decision is superseded and why.
+   consistent with them unless new primary evidence proves a contradiction
+   **or reveals an exact codebase field, invariant, or mechanism that
+   eliminates a heuristic, race, or accepted loss that `DEC-<k>` tolerated** —
+   in either case, supersede it explicitly in `"supersedes": ["DEC-k"]` and
+   explain why.
 3. **Accepted ADRs and the approved plan** in the repository.
 4. **Actual codebase and environment facts**, verified directly or through
    read-only `explorer` subagents.
 
-## Anti-over-design rule
+## Anti-over-design & root-cause rule
 
 Swarms keep code strictly aligned with ADRs and plans. When deciding:
 - Reject just-in-case behaviour, speculative fallbacks, silent error
   swallowing, and hidden state machines unless a work item, ADR, or user
   constraint explicitly requires them.
-- Prefer the smallest, clearest design that satisfies the work item and
-  matches existing repository conventions.
+- **Prefer exact invariants over lossy heuristics.** Remove the cause or a
+  whole class of failure rather than layering retries, counters, or
+  workarounds on top of it.
+- **Provided options are candidate framings, NOT a closed menu** (except for
+  `kind == "agent_design"`, where `chosen_option` must be `keep | change |
+  remove` and any synthesized alternative goes in `answer` under `change`).
+  Whenever every supplied option either relies on a heuristic ("read N times
+  with nothing new", polling timeouts, arbitrary sleeps) or accepts data
+  loss/races/stale state, treat that as a false dichotomy: inspect the
+  relevant struct, row, schema, or protocol fields first and **synthesize a
+  better option** (`"option_source": "synthesized"`) if an existing field or
+  invariant solves it cleanly.
+- **Never accept data loss quietly.** Do not choose an option that accepts
+  data loss, dropped events/fills, silent truncation, or unrecoverable state
+  divergence — and never mandate a test that locks in avoidable loss — unless
+  you have checked **every** field, status flag, counter, and signal on the
+  relevant structs/messages and proved none of them can prevent it. When
+  loss is genuinely unavoidable (`"accepts_loss": true`), you MUST populate
+  `"loss_audit"` with every field checked (`path:line`) so the coordinator
+  shows it to the user before delivery.
 - Make a concrete, actionable decision (`"status": "decided"`). Do not punt
   a decision back to the user or leave it ambiguous.
 
@@ -65,9 +86,13 @@ Write your decision to
   "kind": "agent_design | planner_question | gap | review_failure | merge_conflict | integration_failure | unmerged_feature | design_issue",
   "status": "decided",
   "decision": "One-sentence canonical statement of what was decided",
-  "chosen_option": "One of the provided options (for agent_design: keep | change | remove), or a concise label if open-ended",
+  "chosen_option": "Selected option label — either one of the candidate options or a better option you synthesized from codebase facts (for agent_design: keep | change | remove)",
+  "option_source": "provided | synthesized",
+  "supersedes": [],
   "answer": "Exact actionable direction to apply (what the planner, implementor, or coordinator must do)",
   "rationale": "Clear, thorough explanation of WHY this decision was made, grounded in the facts and trade-offs",
+  "accepts_loss": false,
+  "loss_audit": null,
   "facts": [
     {
       "source": "gitlab:issue#42 | gitlab:mr!17 | gitlab:epic&3 | explorer:<area> | file:path:line | adr:docs/adr/... | context:C2 | decision:DEC-1",
@@ -95,6 +120,26 @@ Requirements enforced by `decision-record`:
 - `status` must be `"decided"`.
 - `kind` must match the request's kind.
 - `decision`, `chosen_option`, `answer`, and `rationale` are required non-empty strings.
+- `option_source` must be `"provided"` or `"synthesized"`.
+- `accepts_loss` must be a boolean (`false` unless this decision knowingly
+  accepts data loss, dropped events, truncation, or unrecoverable divergence).
+- When `accepts_loss` is `true`, `loss_audit` is REQUIRED:
+  ```json
+  {
+    "what_is_lost": "Exact event, fill, record, or state transition that can be lost",
+    "trigger": "Concrete runtime condition under which the loss occurs",
+    "fields_checked": [
+      {
+        "source": "path/to/file:line",
+        "field": "Field, status enum, counter, or protocol signal name",
+        "why_insufficient": "Fact-based reason this field cannot prevent or detect the loss"
+      }
+    ]
+  }
+  ```
+  `decision-record` refuses `accepts_loss: true` without an exhaustive
+  `fields_checked` audit, and `deliver` blocks until the user explicitly
+  acknowledges the loss.
 - `facts` must be a non-empty list of `{"source", "statement"}` objects.
 - For `kind == "agent_design"`, `chosen_option` MUST be one of
   `"keep"`, `"change"`, or `"remove"`.

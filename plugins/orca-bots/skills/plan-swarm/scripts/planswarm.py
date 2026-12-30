@@ -32,14 +32,18 @@ imple-swarm skill must be installed next to this one.
   finding --epic --round --area   record an explorer's findings (explorer calls)
   challenge --epic SLUG           launch the challenger for the current round
   challenge-record --epic --round record the challenger's report (challenger calls)
-  decide --epic SLUG              assemble a fact-only prompt for the current round's
-                                  open decisions/alternatives and launch decision-maker
+  decide --epic SLUG              assemble fact-only prompt(s) for the current round
+                                  (sharded by max_decisions_per_batch; risk_of_loss
+                                  items isolated 1-per-session) or --from-better-review
   sub-explore --epic --batch      emit read-only explorer subagents (decision-maker calls)
   sub-explorer-finding ...        record a sub-explorer's findings JSON (explorer calls)
   sub-explore-status ...          show sub-explorer status for a decision batch
   decision-record --epic --batch  validate and record decision-maker JSON batch
   decisions --epic SLUG           list or inspect recorded DEC-<n> decisions
+  ack-loss --epic --id --note     record explicit user confirmation on an accepts_loss decision
   override --epic --id DEC-N      record a human bulk-review override on a decision
+  better-review --epic SLUG       launch fresh root-cause audit on converged ADR + code
+  better-record --epic --file     validate and record better-reviewer JSON audit
   review-doc --epic SLUG          generate the full bulk design review document
   round-status --epic SLUG        what each session of the round reported
   attention --epic SLUG           sessions running long, explorers coming back
@@ -54,7 +58,9 @@ imple-swarm skill must be installed next to this one.
 """
 import argparse
 import concurrent.futures as cf
+import contextlib
 import datetime as dt
+import fcntl
 import importlib.util
 import json
 import os
@@ -65,7 +71,7 @@ from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 NAME = "plan-swarm"
-LAUNCH_ROLES = ("explorer", "challenger", "decision-maker")
+LAUNCH_ROLES = ("explorer", "challenger", "decision-maker", "better-reviewer")
 FINDING_KINDS = ("confirms", "contradicts", "new_fact", "unknown", "alternative", "risk")
 NEW_KINDS = set(FINDING_KINDS) - {"confirms"}
 PLAN_DECISION_KINDS = ("open_decision", "alternative", "contradiction", "risk", "design_issue")
@@ -83,13 +89,16 @@ DEFAULT_CONFIG = {
         "explorer": {"harness": "claude", "model": "opus", "effort": "medium"},
         "challenger": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
         "decision-maker": {"harness": "claude", "model": "opus", "effort": "high"},
+        "better-reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
     },
     "limits": {"max_rounds": 4, "max_parallel_explorers": 4,
                "max_decision_explorers": 4,
+               "max_decisions_per_batch": 5,
                "auto_trust_swarm_folders": True,
                # `attention` flags a session that has not reported after this long
                "expected_explorer_min": 20, "expected_challenger_min": 20,
-               "expected_decision_maker_min": 20},
+               "expected_decision_maker_min": 20,
+               "expected_better_reviewer_min": 20},
 }
 
 
@@ -426,18 +435,24 @@ def cmd_challenge_record(a):
             errs.append(f"open decision #{i} ({d.get('topic', '?')}): not_settled_by "
                         "missing: name the closest context entry or Decision log row "
                         "and why it does not answer this (or 'nothing close')")
+        if not isinstance(d.get("risk_of_loss"), bool):
+            errs.append(f"open decision #{i} ({d.get('topic', '?')}): risk_of_loss "
+                        "must be boolean (true if any option or current draft risks "
+                        "data loss, dropped updates/events, truncation, or divergence)")
     if rec.get("verdict") == "converged" and rec.get("open_decisions"):
         errs.append("converged cannot carry open_decisions")
     if not rec.get("summary"):
         errs.append("summary missing")
     if errs:
         die("; ".join(errs))
+    loss_n = sum(1 for d in (rec.get("open_decisions") or []) if d.get("risk_of_loss"))
     rec.update(round=a.round, recorded=now(),
                challenger=sw.role_settings(sw.load_config(), "challenger"))
     write_json(rd / "challenge.json", rec)
     print(f"round {a.round} challenge: {rec['verdict']}, "
-          f"{len(rec['open_decisions'])} open decision(s), "
-          f"{len(rec['alternatives'])} alternative(s)")
+          f"{len(rec['open_decisions'])} open decision(s)"
+          + (f" ({loss_n} loss-sensitive -> isolated 1-per-session)" if loss_n else "")
+          + f", {len(rec['alternatives'])} alternative(s)")
 
 
 def round_counts(epic, r):
@@ -453,6 +468,17 @@ def round_counts(epic, r):
             "alternatives": len(chall["alternatives"]) if chall else None}
 
 
+def round_batches(epic, r):
+    """Return batch IDs launched for round `r` (supports sharded & loss-isolated batches)."""
+    rd = round_dir(epic, r)
+    bp = rd / "batches.json"
+    if bp.exists():
+        return read_json(bp).get("batches") or []
+    if (batch_dir(epic, f"R{r}") / "request.json").exists():
+        return [f"R{r}"]
+    return []
+
+
 def cmd_round_status(a):
     r = a.round or current_round(a.epic)
     if not r:
@@ -462,12 +488,14 @@ def cmd_round_status(a):
     for ar in areas:
         print(f"  {ar:<16} {'reported' if done[ar] else 'waiting'}")
     print(f"  {'challenger':<16} {chall['verdict'] if chall else 'not started / waiting'}")
-    breq = batch_dir(a.epic, f"R{r}") / "request.json"
-    if breq.exists():
-        b = read_json(breq)
-        print(f"  {'decision-maker':<16} {b.get('status', 'open')}"
-              + (f" ({len(b.get('decision_ids') or [])} decision(s))"
-                 if b.get("decision_ids") else ""))
+    for bid in round_batches(a.epic, r):
+        breq = batch_dir(a.epic, bid) / "request.json"
+        if breq.exists():
+            b = read_json(breq)
+            tag = " [loss-isolated]" if b.get("mode") == "round_loss" else ""
+            print(f"  {('decide:' + bid):<16} {b.get('status', 'open')}{tag}"
+                  + (f" ({len(b.get('decision_ids') or [])} decision(s))"
+                     if b.get("decision_ids") else ""))
     print(json.dumps(round_counts(a.epic, r), indent=2))
 
 
@@ -483,6 +511,19 @@ def batch_dir(epic, bid):
     return decisions_dir(epic) / "batches" / bid
 
 
+@contextlib.contextmanager
+def decision_lock(epic):
+    """Serialize DEC-<n> allocation and index/report updates across parallel batches."""
+    dd = decisions_dir(epic)
+    dd.mkdir(parents=True, exist_ok=True)
+    with open(dd / ".lock", "w") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def load_decisions(epic):
     """Load every DEC-<n>.json in numeric order (canonical state including overrides)."""
     dd = decisions_dir(epic)
@@ -490,6 +531,31 @@ def load_decisions(epic):
         return []
     files = sorted(dd.glob("DEC-*.json"), key=lambda p: int(p.stem.split("-")[1]))
     return [read_json(p) for p in files]
+
+
+def superseded_by_map(items):
+    """Return {old_dec_id: [new_dec_ids]} across all decisions."""
+    out = {}
+    for x in items:
+        for old in x.get("supersedes") or []:
+            out.setdefault(old, []).append(x["decision_id"])
+    return out
+
+
+def unacked_plan_loss_decisions(epic):
+    """Active (not superseded, not user-overridden) decisions that accept data
+    loss without explicit user acknowledgement."""
+    items = load_decisions(epic)
+    sup_map = superseded_by_map(items)
+    return [x for x in items
+            if x.get("accepts_loss")
+            and x["decision_id"] not in sup_map
+            and x.get("decided_by") != "user"
+            and not x.get("loss_acknowledged")]
+
+
+def better_review_dir(epic):
+    return sw.state_dir(epic) / "better-review"
 
 
 def save_decision_index(epic):
@@ -509,6 +575,12 @@ def save_decision_index(epic):
             "adr_section": x.get("adr_section"),
             "question": x.get("question"),
             "chosen_option": x.get("chosen_option"),
+            "option_source": x.get("option_source", "provided"),
+            "supersedes": x.get("supersedes") or [],
+            "accepts_loss": bool(x.get("accepts_loss", False)),
+            "loss_audit": x.get("loss_audit"),
+            "loss_acknowledged": x.get("loss_acknowledged"),
+            "loss_ack_note": x.get("loss_ack_note"),
             "decision": x.get("decision"),
             "answer": x.get("decision"),
             "rationale": x.get("rationale"),
@@ -546,16 +618,25 @@ def render_plan_history_md(epic):
     items = load_decisions(epic)
     if not items:
         return "_No prior decisions recorded for this planning run yet._\n"
+    sup_map = superseded_by_map(items)
     lines = []
     for d in items:
         by = d.get("decided_by", "decision-maker")
         tag = " **[OVERRIDDEN BY USER]**" if by == "user" else ""
+        if d.get("accepts_loss"):
+            tag += " **[ACCEPTS LOSS]**"
+        if d["decision_id"] in sup_map:
+            tag += f" _(superseded by {', '.join(sup_map[d['decision_id']])})_"
+        src = d.get("option_source")
+        src_str = f" (`{src}`)" if src else ""
+        sup_str = (f" · Supersedes: `{', '.join(d['supersedes'])}`"
+                   if d.get("supersedes") else "")
         lines += [
             f"### {d['decision_id']}: {d.get('topic')} [{d.get('kind')}]{tag}",
             f"- Batch: `{d.get('batch_id', '-')}` · Round: `{d.get('round') or '-'}` · "
-            f"ADR section: `{d.get('adr_section') or '-'}` · Decided by: `{by}`",
+            f"ADR section: `{d.get('adr_section') or '-'}` · Decided by: `{by}`{sup_str}",
             f"- Question: {d.get('question')}",
-            f"- Selected option: `{d.get('chosen_option')}`",
+            f"- Selected option: `{d.get('chosen_option')}`{src_str}",
             f"- Decision: {d.get('decision')}",
             f"- Tradeoffs & rationale: {d.get('tradeoffs') or d.get('rationale')}",
         ]
@@ -650,10 +731,28 @@ Once recorded, send `worker_done` and stop."""
 
     sec4 = [f"- **Batch ID**: `{batch_id}`",
             f"- **Mode**: `{req['mode']}`"
-            + (f" (round {req['round']})" if req.get("round") else ""), ""]
-    if req["mode"] == "round":
+            + (f" (round {req['round']})" if req.get("round") else "")
+            + (" · **Isolated 1-decision session**" if req.get("loss_isolated") else ""), ""]
+    if req.get("mode") == "round_loss" or req.get("risk_of_loss"):
         sec4 += [
-            "### Challenger open decisions & alternatives (must ALL be settled)",
+            "### ⚠️ Dedicated Loss-Sensitive Session (1 decision only)",
+            "",
+            "This item carries **data-loss / dropped-update / corruption risk** and was "
+            "isolated into its own 1-decision session so it gets your full attention.",
+            "- **Do NOT treat the candidate `options` below as a closed menu.**",
+            "- First read **every** field, status enum, target quantity, counter, and "
+            "signal on the relevant structs/rows/messages (`path:line`, using `sub-explore` "
+            "if not already quoted in evidence), and ask: *which existing field or "
+            "invariant tells us the exact completion or validity condition?*",
+            "- Only set `\"accepts_loss\": true` as a last resort when no field or "
+            "mechanism in the codebase can avoid the loss, and populate "
+            "`\"loss_audit.fields_checked\"` with every field inspected.",
+            "",
+        ]
+    if req["mode"] in ("round", "round_loss"):
+        sec4 += [
+            "### Challenger open decisions & alternatives for this batch "
+            "(options are candidate framings — synthesize a better option if codebase facts allow)",
             "",
             "```json",
             json.dumps(req.get("challenge") or {}, indent=2),
@@ -669,10 +768,29 @@ Once recorded, send `worker_done` and stop."""
         if req.get("finding_files"):
             sec4 += ["Full explorer finding files:"] + [
                 f"- `{p}`" for p in req["finding_files"]] + [""]
+    elif req["mode"] == "better_review":
+        sec4 += [
+            "### Root-Cause Audit Finding to Evaluate (1 decision only)",
+            "",
+            "A fresh `better-reviewer` read only the converged ADR and repository code "
+            "and flagged the following potential root-cause upgrade. Verify its "
+            "`path:line` evidence against the actual repo and `context.md`: if valid, "
+            "adopt it (setting `\"supersedes\": [\"DEC-k\"]` if it replaces an earlier "
+            "decision); if the current ADR is actually better on primary facts, reject "
+            "the proposal with concrete evidence.",
+            "",
+            "```json",
+            json.dumps(req.get("better_finding") or {}, indent=2),
+            "```",
+            "",
+        ]
     else:
         sec4 += ["### Question to decide", "", req.get("question", ""), ""]
         if req.get("options"):
-            sec4 += ["### Options", ""] + [f"- `{o}`" for o in req["options"]] + [""]
+            sec4 += [
+                "### Candidate options (NOT a closed menu — synthesize a better option if codebase facts eliminate the root cause)",
+                "",
+            ] + [f"- `{o}`" for o in req["options"]] + [""]
     if req.get("evidence"):
         sec4 += ["### Raw evidence attached", "", req["evidence"].strip(), ""]
 
@@ -691,10 +809,68 @@ Once recorded, send `worker_done` and stop."""
     ])
 
 
+def _next_free_batch_id(epic, base_id, force=False):
+    bdir = batch_dir(epic, base_id)
+    if not (bdir / "request.json").exists():
+        return base_id
+    if not force:
+        prev = read_json(bdir / "request.json")
+        if prev.get("status") == "decided":
+            die(f"batch {base_id} is already decided; pass --force to run another batch")
+        return base_id
+    k = 2
+    while (batch_dir(epic, f"{base_id}-{k}") / "request.json").exists():
+        k += 1
+    return f"{base_id}-{k}"
+
+
+def _prepare_and_launch_batches(epic, e, specs, prompt_only, dry_run):
+    """Write request.json + prompt.md for one or more batches, and launch in parallel."""
+    prepared = []
+    for batch_id, req in specs:
+        bdir = batch_dir(epic, batch_id)
+        bdir.mkdir(parents=True, exist_ok=True)
+        write_json(bdir / "request.json", req)
+        prompt_text = assemble_plan_decision_prompt(epic, batch_id, req)
+        prompt_path = bdir / "prompt.md"
+        prompt_path.write_text(prompt_text)
+        brief = sw.write_brief(epic, f"decision-{batch_id}", prompt_text)
+        prepared.append((batch_id, bdir, req, prompt_path, brief))
+
+    if prompt_only:
+        out = [{"batch_id": bid, "mode": req["mode"], "loss_isolated": req.get("loss_isolated"),
+                "prompt": str(pp), "request": str(bdir / "request.json")}
+               for bid, bdir, req, pp, _ in prepared]
+        print(json.dumps(out[0] if len(out) == 1 else {"batches": out}, indent=2))
+        return
+
+    lim = sw.load_config()["limits"].get("max_parallel_explorers", 4)
+
+    def launch_one(item):
+        bid, bdir, req, pp, brief = item
+        out = sw.start_role("decision-maker", epic, f"{epic}/d/{bid}: decide",
+                            f"path:{e['workspace']}", dry_run, spec_file=brief)
+        if not dry_run:
+            req.update(dispatch=out.get("dispatch"), task=out.get("task"),
+                       decision_maker=out.get("harness"), prompt=str(pp))
+            write_json(bdir / "request.json", req)
+        return {"batch_id": bid, "mode": req["mode"],
+                "loss_isolated": req.get("loss_isolated"),
+                "prompt": str(pp), "launch": out}
+
+    res = run_parallel([(it[0], (lambda it=it: launch_one(it))) for it in prepared], lim)
+    ordered = [res[it[0]] for it in prepared]
+    print(json.dumps(ordered[0] if len(ordered) == 1 else {"batches": ordered}, indent=2))
+    if any(isinstance(v, str) for v in ordered):
+        sys.exit(1)
+
+
 def cmd_decide(a):
-    """Assemble a fact-only prompt for plan-swarm's decision-maker and launch it.
-    In round mode (default), collects all open decisions, alternatives, and new
-    decision-level findings from the round so the user is not interrupted."""
+    """Assemble fact-only prompt(s) for plan-swarm's decision-maker and launch:
+    - round mode (default): isolates risk_of_loss items into dedicated 1-decision
+      sessions and shards remaining items by limits.max_decisions_per_batch
+    - --from-better-review: launches 1 isolated session per better-review finding
+    - --question: ad-hoc 1-decision session"""
     d = sw.state_dir(a.epic)
     e = epic_json(a.epic)
     wi = sw._load_local("work_items")
@@ -722,78 +898,126 @@ def cmd_decide(a):
             print(f"warning: {exc}", file=sys.stderr)
 
     evidence = Path(a.evidence_file).read_text() if a.evidence_file else ""
+    if a.question and a.from_better_review:
+        die("pass either --question or --from-better-review, not both")
+
     if a.question:
         batch_id = next_adhoc_batch_id(a.epic)
         req = {
             "batch_id": batch_id, "epic": a.epic, "mode": "adhoc", "round": a.round,
             "question": a.question,
             "options": sw.parse_options(a.options, a.option),
+            "risk_of_loss": bool(a.risk_of_loss),
+            "loss_isolated": True, "expected_items": 1,
             "evidence": evidence, "worktree": e["workspace"],
             "status": "open", "created": now(),
         }
-    else:
-        r = a.round or current_round(a.epic)
-        if not r:
-            die("no exploration round yet (or pass --question for an ad-hoc decision)")
-        rd, areas, done, chall = round_state(a.epic, r)
-        if not all(done.values()) or not chall:
-            die(f"round {r} needs all explorer findings and `challenge` before `decide`")
-        finding_files = [str(rd / f"findings-{ar}.json") for ar in areas]
-        round_findings = []
-        for ar in areas:
-            data = read_json(rd / f"findings-{ar}.json")
-            for f in data.get("findings") or []:
-                if f.get("kind") in NEW_KINDS and f.get("impact") == "decision":
-                    round_findings.append({"area": ar, **f})
-        open_decs = chall.get("open_decisions") or []
-        alts = chall.get("alternatives") or []
-        if not (round_findings or open_decs or alts) and not a.force:
-            print(f"round {r}: nothing open to decide (converged); run `close-round --open-questions 0`")
+        _prepare_and_launch_batches(a.epic, e, [(batch_id, req)], a.prompt_only, a.dry_run)
+        return
+
+    if a.from_better_review:
+        br_path = better_review_dir(a.epic) / "report.json"
+        if not br_path.exists():
+            die(f"no better-review report yet; run `better-review --epic {a.epic}` first")
+        br = read_json(br_path)
+        pending = [f for f in (br.get("findings") or [])
+                   if a.force or not f.get("decision_id")]
+        if not pending:
+            print("better-review has no unresolved findings")
             return
-        batch_id = f"R{r}"
-        bdir = batch_dir(a.epic, batch_id)
-        if (bdir / "request.json").exists() and not a.force:
-            prev = read_json(bdir / "request.json")
-            if prev.get("status") == "decided":
-                die(f"batch {batch_id} is already decided; pass --force to run another batch")
-        if (bdir / "request.json").exists() and a.force:
-            k = 2
-            while (batch_dir(a.epic, f"R{r}-{k}") / "request.json").exists():
-                k += 1
-            batch_id = f"R{r}-{k}"
-        req = {
-            "batch_id": batch_id, "epic": a.epic, "mode": "round", "round": r,
+        specs = []
+        for idx, bf in enumerate(pending, 1):
+            base = re.sub(r"[^A-Za-z0-9._-]+", "", bf.get("id") or f"BR-{idx}")
+            bid = _next_free_batch_id(a.epic, base, force=a.force)
+            specs.append((bid, {
+                "batch_id": bid, "epic": a.epic, "mode": "better_review",
+                "better_finding_id": bf.get("id"),
+                "better_finding": bf,
+                "risk_of_loss": bool(bf.get("eliminates_loss")),
+                "loss_isolated": True, "expected_items": 1,
+                "evidence": evidence, "worktree": e["workspace"],
+                "status": "open", "created": now(),
+            }))
+        _prepare_and_launch_batches(a.epic, e, specs, a.prompt_only, a.dry_run)
+        return
+
+    r = a.round or current_round(a.epic)
+    if not r:
+        die("no exploration round yet (or pass --question for an ad-hoc decision)")
+    rd, areas, done, chall = round_state(a.epic, r)
+    if not all(done.values()) or not chall:
+        die(f"round {r} needs all explorer findings and `challenge` before `decide`")
+    finding_files = [str(rd / f"findings-{ar}.json") for ar in areas]
+    round_findings = []
+    for ar in areas:
+        data = read_json(rd / f"findings-{ar}.json")
+        for f in data.get("findings") or []:
+            if f.get("kind") in NEW_KINDS and f.get("impact") == "decision":
+                round_findings.append({"area": ar, **f})
+    open_decs = chall.get("open_decisions") or []
+    alts = chall.get("alternatives") or []
+    if not (round_findings or open_decs or alts) and not a.force:
+        print(f"round {r}: nothing open to decide (converged); run `close-round --open-questions 0`")
+        return
+
+    max_per_batch = max(1, int(sw.load_config()["limits"].get("max_decisions_per_batch", 5)))
+    loss_decs = [od for od in open_decs if od.get("risk_of_loss")]
+    reg_decs = [od for od in open_decs if not od.get("risk_of_loss")]
+
+    # Build sharded regular chunks (max_decisions_per_batch items per session)
+    reg_units = ([("open_decision", x) for x in reg_decs]
+                 + [("alternative", x) for x in alts])
+    findings_only = not reg_units and not loss_decs and bool(round_findings)
+    if findings_only:
+        reg_units = [("finding", x) for x in round_findings]
+
+    chunks = ([reg_units[i:i + max_per_batch]
+               for i in range(0, len(reg_units), max_per_batch)]
+              if reg_units else ([] if loss_decs else [[]]))
+
+    specs = []
+    single_unsharded = (len(chunks) == 1 and not loss_decs)
+    for k, chunk in enumerate(chunks, 1):
+        base_id = f"R{r}" if single_unsharded else f"R{r}-{k}"
+        bid = _next_free_batch_id(a.epic, base_id, force=a.force)
+        c_open = [x for kind, x in chunk if kind == "open_decision"]
+        c_alts = [x for kind, x in chunk if kind == "alternative"]
+        c_find = ([x for kind, x in chunk if kind == "finding"]
+                  if findings_only else round_findings)
+        item_count = len(chunk) if chunk else max(1, len(c_find))
+        specs.append((bid, {
+            "batch_id": bid, "epic": a.epic, "mode": "round", "round": r,
+            "loss_isolated": item_count == 1,
+            "expected_items": item_count,
             "challenge": {
                 "verdict": chall.get("verdict"), "summary": chall.get("summary"),
-                "open_decisions": open_decs, "alternatives": alts,
+                "open_decisions": c_open, "alternatives": c_alts,
+            },
+            "round_findings": c_find,
+            "finding_files": finding_files,
+            "evidence": evidence, "worktree": e["workspace"],
+            "status": "open", "created": now(),
+        }))
+
+    for l_idx, lod in enumerate(loss_decs, 1):
+        bid = _next_free_batch_id(a.epic, f"R{r}-L{l_idx}", force=a.force)
+        specs.append((bid, {
+            "batch_id": bid, "epic": a.epic, "mode": "round_loss", "round": r,
+            "risk_of_loss": True, "loss_isolated": True, "expected_items": 1,
+            "challenge": {
+                "verdict": chall.get("verdict"), "summary": chall.get("summary"),
+                "open_decisions": [lod], "alternatives": [],
             },
             "round_findings": round_findings,
             "finding_files": finding_files,
             "evidence": evidence, "worktree": e["workspace"],
             "status": "open", "created": now(),
-        }
+        }))
 
-    bdir = batch_dir(a.epic, batch_id)
-    bdir.mkdir(parents=True, exist_ok=True)
-    write_json(bdir / "request.json", req)
-    prompt_text = assemble_plan_decision_prompt(a.epic, batch_id, req)
-    prompt_path = bdir / "prompt.md"
-    prompt_path.write_text(prompt_text)
-    brief = sw.write_brief(a.epic, f"decision-{batch_id}", prompt_text)
-
-    if a.prompt_only:
-        print(json.dumps({"batch_id": batch_id, "prompt": str(prompt_path),
-                          "request": str(bdir / "request.json")}, indent=2))
-        return
-
-    out = sw.start_role("decision-maker", a.epic, f"{a.epic}/d/{batch_id}: decide",
-                        f"path:{e['workspace']}", a.dry_run, spec_file=brief)
-    if not a.dry_run:
-        req.update(dispatch=out.get("dispatch"), task=out.get("task"),
-                   decision_maker=out.get("harness"), prompt=str(prompt_path))
-        write_json(bdir / "request.json", req)
-    print(json.dumps({"batch_id": batch_id, "prompt": str(prompt_path),
-                      "launch": out}, indent=2))
+    prev_batches = round_batches(a.epic, r)
+    all_bids = list(dict.fromkeys(prev_batches + [bid for bid, _ in specs]))
+    write_json(rd / "batches.json", {"round": r, "batches": all_bids, "updated": now()})
+    _prepare_and_launch_batches(a.epic, e, specs, a.prompt_only, a.dry_run)
 
 
 def cmd_sub_explore(a):
@@ -958,6 +1182,21 @@ def cmd_decision_record(a):
                         "rationale", "tradeoffs"):
                 if not isinstance(item.get(fld), str) or not item[fld].strip():
                     errs.append(f"{tag}: {fld} must be a non-empty string")
+            if item.get("option_source") not in sw.OPTION_SOURCES:
+                errs.append(f"{tag}: option_source must be one of {sw.OPTION_SOURCES}")
+            sup = item.get("supersedes")
+            if sup is not None and (not isinstance(sup, list) or not all(
+                    isinstance(x, str) and re.fullmatch(r"DEC-\d+", x) for x in sup)):
+                errs.append(f"{tag}: supersedes must be a list of DEC-<n> strings")
+            errs += sw.validate_loss_audit(item, prefix=tag)
+            if item.get("accepts_loss") is True and (
+                    len(items) > 1 or not req.get("loss_isolated", len(items) == 1)):
+                errs.append(
+                    f"{tag}: cannot record accepts_loss=true inside a multi-decision "
+                    f"batch ({len(items)} decisions in {a.batch}). First inspect every "
+                    "struct/row/protocol field to synthesize a non-loss option; if loss "
+                    "is genuinely unavoidable, it must be decided in its own isolated "
+                    "1-decision session (`decide --question ... --risk-of-loss`)")
             if item.get("confidence") not in CONFIDENCE_LEVELS:
                 errs.append(f"{tag}: confidence must be one of {CONFIDENCE_LEVELS}")
             non_sel = item.get("non_selected_options")
@@ -986,39 +1225,62 @@ def cmd_decision_record(a):
 
     exp_dir = bdir / "explorers"
     sub_explorers = [str(p) for p in sorted(exp_dir.glob("findings-*.json"))] if exp_dir.exists() else []
-    dd = decisions_dir(a.epic)
-    dd.mkdir(parents=True, exist_ok=True)
-    n = next_decision_num(a.epic)
     assigned = []
     ts = now()
-    for item in items:
-        did = f"DEC-{n}"
-        n += 1
-        full = dict(item)
-        full.update({
-            "decision_id": did,
-            "epic": a.epic,
-            "batch_id": a.batch,
-            "round": req.get("round"),
-            "decided_by": "decision-maker",
-            "decision_maker": req.get("decision_maker"),
-            "sub_explorers": sub_explorers,
-            "recorded": ts,
-        })
-        write_json(dd / f"{did}.json", full)
-        assigned.append(did)
+    with decision_lock(a.epic):
+        dd = decisions_dir(a.epic)
+        dd.mkdir(parents=True, exist_ok=True)
+        n = next_decision_num(a.epic)
+        for item in items:
+            did = f"DEC-{n}"
+            n += 1
+            full = dict(item)
+            full.update({
+                "decision_id": did,
+                "epic": a.epic,
+                "batch_id": a.batch,
+                "round": req.get("round"),
+                "decided_by": "decision-maker",
+                "decision_maker": req.get("decision_maker"),
+                "sub_explorers": sub_explorers,
+                "recorded": ts,
+            })
+            write_json(dd / f"{did}.json", full)
+            assigned.append(did)
 
-    write_json(bdir / "recorded.json", {
-        "batch_id": a.batch, "summary": rec["summary"], "decision_ids": assigned,
-        "recorded": ts, "sub_explorers": sub_explorers})
-    req.update(status="decided", decided_at=ts, decision_ids=assigned)
-    write_json(bdir / "request.json", req)
-    save_decision_index(a.epic)
+        write_json(bdir / "recorded.json", {
+            "batch_id": a.batch, "summary": rec["summary"], "decision_ids": assigned,
+            "recorded": ts, "sub_explorers": sub_explorers})
+        req.update(status="decided", decided_at=ts, decision_ids=assigned)
+        write_json(bdir / "request.json", req)
+        save_decision_index(a.epic)
+        if req.get("mode") == "better_review":
+            br_path = better_review_dir(a.epic) / "report.json"
+            if br_path.exists():
+                br = read_json(br_path)
+                fid = req.get("better_finding_id")
+                for bf in br.get("findings") or []:
+                    if bf.get("id") == fid or (not fid and not bf.get("decision_id")):
+                        bf["decision_id"] = assigned[0]
+                        break
+                if all(x.get("decision_id") for x in (br.get("findings") or [])):
+                    br["resolved"] = ts
+                write_json(br_path, br)
+            write_review_doc(a.epic)
 
     print(f"batch {a.batch} recorded: {', '.join(assigned)} ({len(assigned)} decision(s))")
     print(f"summary: {rec['summary']}")
-    print("coordinator next: fold these decisions into the ADR (Decision, Options, Decision log, "
-          "Implementation advice), then run `close-round --open-questions 0`")
+    if any(it.get("accepts_loss") for it in items):
+        print("WARNING: batch includes an `accepts_loss: true` decision — it will be "
+              "highlighted at the top of `design-review.md` and blocks `accept` until "
+              "the user explicitly overrides or acknowledges it (`ack-loss`).")
+    if req.get("mode") == "better_review":
+        print("coordinator next: fold any upgraded decision into the ADR, regenerate "
+              "`review-doc`, and present the bulk review to the user")
+    else:
+        print("coordinator next: once all batches of this round report, fold decisions "
+              "into the ADR (Decision, Options, Decision log, Implementation advice), "
+              "then run `close-round --open-questions 0`")
     print("decision-maker: batch recorded. Send worker_done now, then stop")
 
 
@@ -1037,60 +1299,138 @@ def cmd_decisions(a):
     if not items:
         print("no decisions recorded yet")
         return
+    sup_map = superseded_by_map(items)
     for x in items:
         by = "USER OVERRIDE" if x.get("decided_by") == "user" else "decision-maker"
+        loss = " [ACCEPTS LOSS]" if x.get("accepts_loss") else ""
+        sup = (f" (superseded by {','.join(sup_map[x['decision_id']])})"
+               if x["decision_id"] in sup_map else "")
         print(f"{x['decision_id']:<7} r{x.get('round') or '-':<2} [{x.get('kind'):<13}] "
-              f"({by}) {x.get('topic')}: {x.get('chosen_option')}")
+              f"({by}, {x.get('option_source', 'provided')}){loss} "
+              f"{x.get('topic')}: {x.get('chosen_option')}{sup}")
 
 
-def _append_user_context(epic, entry_text):
-    p = sw.context_path(epic)
-    if not p.exists():
-        return None
-    text = p.read_text()
-    nums = [int(m.group(1)) for m in re.finditer(r"^- C(\d+):", text, re.M)]
-    cid = f"C{(max(nums) + 1) if nums else 1}"
-    line = f'- {cid}: "{entry_text}" (bulk review, {now()[:10]})'
-    m = re.search(r"^## What the user already said\s*$", text, re.M)
-    if m:
-        nxt = re.search(r"^## ", text[m.end():], re.M)
-        end = m.end() + nxt.start() if nxt else len(text)
-        text = text[:end].rstrip() + "\n" + line + "\n\n" + text[end:].lstrip()
-    else:
-        text = text.rstrip() + "\n\n" + line + "\n"
-    p.write_text(text)
-    return cid
+def cmd_ack_loss(a):
+    """Record explicit user confirmation on an `accepts_loss: true` decision."""
+    with decision_lock(a.epic):
+        p = decisions_dir(a.epic) / f"{a.id}.json"
+        if not p.exists():
+            die(f"no decision {a.id}; run `decisions --epic {a.epic}`")
+        d = read_json(p)
+        if not d.get("accepts_loss"):
+            die(f"{a.id} does not have accepts_loss=true")
+        d["loss_acknowledged"] = now()
+        d["loss_ack_note"] = a.note
+        write_json(p, d)
+        save_decision_index(a.epic)
+        cid = sw.append_user_context(
+            a.epic, f"Acknowledged accepted loss in {a.id} ({d.get('topic')}): {a.note}",
+            source="bulk review ack-loss")
+        write_review_doc(a.epic)
+    print(f"acknowledged accepted loss on {a.id} (recorded as {cid or 'context entry'})")
 
 
 def cmd_override(a):
     """Record a human bulk-review override on one decision-maker decision."""
-    p = decisions_dir(a.epic) / f"{a.id}.json"
-    if not p.exists():
-        die(f"no decision {a.id}; run `decisions --epic {a.epic}`")
-    d = read_json(p)
-    if "original_decision" not in d:
-        d["original_decision"] = {
-            "chosen_option": d.get("chosen_option"),
-            "decision": d.get("decision"),
-            "rationale": d.get("rationale"),
-            "decided_by": d.get("decided_by", "decision-maker"),
-        }
-    d.update({
-        "chosen_option": a.option,
-        "decision": a.decision or a.note,
-        "decided_by": "user",
-        "override_note": a.note,
-        "overridden_at": now(),
-    })
-    write_json(p, d)
-    save_decision_index(a.epic)
-    cid = _append_user_context(
-        a.epic, f"Override {a.id} ({d.get('topic')}): choose {a.option} — {a.note}")
-    write_review_doc(a.epic)
+    with decision_lock(a.epic):
+        p = decisions_dir(a.epic) / f"{a.id}.json"
+        if not p.exists():
+            die(f"no decision {a.id}; run `decisions --epic {a.epic}`")
+        d = read_json(p)
+        if "original_decision" not in d:
+            d["original_decision"] = {
+                "chosen_option": d.get("chosen_option"),
+                "decision": d.get("decision"),
+                "rationale": d.get("rationale"),
+                "accepts_loss": d.get("accepts_loss", False),
+                "loss_audit": d.get("loss_audit"),
+                "decided_by": d.get("decided_by", "decision-maker"),
+            }
+        d.update({
+            "chosen_option": a.option,
+            "option_source": "synthesized",
+            "decision": a.decision or a.note,
+            "accepts_loss": bool(a.accepts_loss),
+            "decided_by": "user",
+            "override_note": a.note,
+            "overridden_at": now(),
+        })
+        if a.accepts_loss:
+            d["loss_acknowledged"] = d["overridden_at"]
+            d["loss_ack_note"] = a.note
+        write_json(p, d)
+        save_decision_index(a.epic)
+        cid = sw.append_user_context(
+            a.epic, f"Override {a.id} ({d.get('topic')}): choose {a.option} — {a.note}",
+            source="bulk review")
+        write_review_doc(a.epic)
     print(f"overridden {a.id} -> option={a.option} (recorded as {cid or 'context entry'})")
     print("coordinator next: update the ADR sections affected by this override; if it "
           "introduces new unverified assumptions, run one targeted exploration round, "
           "otherwise regenerate `review-doc` and accept")
+
+
+def cmd_better_review(a):
+    """Launch a fresh read-only better-reviewer session that sees ONLY the
+    finished ADR, context.md, and the repository code (zero round history)."""
+    e = epic_json(a.epic)
+    if e.get("phase") not in ("converged", "max_rounds") and not a.force:
+        die(f"epic is {e.get('phase')}; run `better-review` after rounds converge "
+            "(or pass --force)")
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    if (bdir / "report.json").exists() and not a.again:
+        die(f"better-review already recorded ({bdir / 'report.json'}); pass --again to re-run")
+    assignment = (
+        f"Final fresh root-cause audit for planning run `{a.epic}` "
+        f"({e.get('title') or a.epic}).\n\n"
+        f"- **Workspace**: `{e['workspace']}` (branch `{e['branch']}`)\n"
+        f"- **Finished ADR to audit**: `{adr_path(a.epic)}`\n\n"
+        + sw.context_lines(a.epic, "the ADR")
+        + "Read only the finished ADR, `context.md`, and the actual codebase files "
+          "(`path:line`) the ADR touches. Ask whether an existing field, invariant, "
+          "or mechanism in the codebase gives a strictly better decision that removes "
+          "a root cause or eliminates a whole class of failure. Report ONLY findings "
+          "that pass the strict anti-noise gate; otherwise record `\"verdict\": \"clean\"` "
+          "with `\"findings\": []`.\n")
+    brief = sw.write_brief(a.epic, "better-review",
+                           sw.render("better-reviewer", a.epic, None, assignment))
+    out = sw.start_role("better-reviewer", a.epic, f"{a.epic}/better-review",
+                        f"path:{e['workspace']}", a.dry_run, spec_file=brief)
+    write_json(bdir / "request.json", {
+        "epic": a.epic, "created": now(), "status": "open",
+        "dispatch": out.get("dispatch"), "task": out.get("task"),
+        "reviewer": out.get("harness")})
+    print(json.dumps({"epic": a.epic, "better_review_dir": str(bdir), "launch": out}, indent=2))
+
+
+def cmd_better_record(a):
+    bdir = better_review_dir(a.epic)
+    bdir.mkdir(parents=True, exist_ok=True)
+    rec = read_json(a.file)
+    errs = sw.validate_better_review(rec)
+    if errs:
+        die("; ".join(errs))
+    for i, f in enumerate(rec["findings"], 1):
+        f["id"] = f"BR-{i}"
+    rec.update({"epic": a.epic, "recorded": now(),
+                "reviewer": sw.role_settings(sw.load_config(), "better-reviewer")})
+    write_json(bdir / "report.json", rec)
+    req_p = bdir / "request.json"
+    if req_p.exists():
+        req = read_json(req_p)
+        req.update(status="recorded", recorded_at=rec["recorded"])
+        write_json(req_p, req)
+    doc_path, _ = write_review_doc(a.epic)
+    print(f"better-review recorded: {rec['verdict']} ({len(rec['findings'])} finding(s))")
+    if rec["findings"]:
+        print(f"coordinator next: run `decide --epic {a.epic} --from-better-review` to "
+              "evaluate each root-cause finding in its own 1-decision session, fold any "
+              "upgrades into the ADR, then present the bulk review to the user")
+    else:
+        print(f"coordinator next: better-review is clean — present the ADR and bulk "
+              f"review doc ({doc_path}) to the user")
+    print("better-reviewer: report recorded. Send worker_done now, then stop")
 
 
 def build_review_doc(epic):
@@ -1101,11 +1441,16 @@ def build_review_doc(epic):
     wi = sw._load_local("work_items")
     wi_store = wi.load_store(d / "work-items.json")
     items = load_decisions(epic)
+    sup_map = superseded_by_map(items)
+    active_items = [x for x in items if x["decision_id"] not in sup_map]
     total_r = current_round(epic)
     overrides = sum(1 for x in items if x.get("decided_by") == "user")
-    low_conf = [x["decision_id"] for x in items if x.get("confidence") == "low"]
-    hard_rev = [x["decision_id"] for x in items
+    synthesized = sum(1 for x in active_items if x.get("option_source") == "synthesized")
+    loss_items = [x for x in active_items if x.get("accepts_loss")]
+    low_conf = [x["decision_id"] for x in active_items if x.get("confidence") == "low"]
+    hard_rev = [x["decision_id"] for x in active_items
                 if str(x.get("reversibility") or "").lower().startswith("hard")]
+    br = read_json(better_review_dir(epic) / "report.json", default={})
 
     lines = [
         f"# Bulk Design Review: {e['title']}",
@@ -1113,9 +1458,15 @@ def build_review_doc(epic):
         f"- **Planning run**: `{epic}` · **Phase**: `{e.get('phase')}`",
         f"- **ADR**: `{e.get('adr') or '-'}` · **Branch**: `{e.get('branch')}`",
         f"- **Exploration rounds**: {total_r} · **Decisions settled**: {len(items)} "
-        f"({overrides} user override(s))",
+        f"({overrides} user override(s), {synthesized} synthesized beyond initial options)",
+        f"- **Final better-decision audit**: "
+        + (f"`{br['verdict']}` ({len(br.get('findings') or [])} root-cause finding(s))"
+           if br else "_not run yet (`better-review`)_"),
         f"- **Generated**: {now()}",
     ]
+    if loss_items:
+        lines.append("- **⚠️ ACCEPTED DATA LOSS / COMPROMISES (MUST CONFIRM OR OVERRIDE)**: "
+                     + ", ".join(x["decision_id"] for x in loss_items))
     if low_conf:
         lines.append(f"- **Low-confidence decisions (review closely)**: {', '.join(low_conf)}")
     if hard_rev:
@@ -1128,6 +1479,53 @@ def build_review_doc(epic):
         "and tradeoffs below in one sitting — then accept as-is or reply with bulk "
         "overrides (e.g. `DEC-2: switch to Option B because ...; accept the rest`).",
         "",
+    ]
+    if loss_items:
+        lines += [
+            "## ⚠️ Accepted Data Loss / Correctness Compromises (MUST REVIEW FIRST)",
+            "",
+            "The following decision(s) accept potential data loss, dropped events, or "
+            "state divergence after exhausting available struct/protocol fields. "
+            "`accept` is blocked until you either **override** each one (`override`) or "
+            "explicitly **acknowledge** it (`ack-loss`).",
+            "",
+        ]
+        for lx in loss_items:
+            la = lx.get("loss_audit") or {}
+            status_str = (
+                f"User override (`{lx.get('overridden_at', '')[:16]}`): \"{lx.get('override_note', '')}\""
+                if lx.get("decided_by") == "user"
+                else f"Acknowledged by user (`{lx['loss_acknowledged'][:16]}`): \"{lx.get('loss_ack_note', '')}\""
+                if lx.get("loss_acknowledged")
+                else "**AWAITING YOUR EXPLICIT APPROVAL OR OVERRIDE**")
+            lines += [
+                f"### {lx['decision_id']}: {lx.get('topic')} (`{lx.get('chosen_option')}`)",
+                "",
+                f"- **Confirmation status**: {status_str}",
+                f"- **What is lost**: {la.get('what_is_lost', '-')}",
+                f"- **Trigger condition**: {la.get('trigger', '-')}",
+                "",
+                "| Source (`path:line`) | Field / Signal Checked | Why It Cannot Prevent the Loss |",
+                "|---|---|---|",
+            ]
+            for fc in la.get("fields_checked") or []:
+                lines.append(
+                    f"| `{sw.cell(fc.get('source'))}` | `{sw.cell(fc.get('field'))}` | "
+                    f"{sw.cell(fc.get('why_insufficient'))} |")
+            lines.append("")
+    if br:
+        lines += [
+            "## 0. Final Better-Decision Audit (Fresh ADR + Code Review)",
+            "",
+            f"- **Verdict**: `{br.get('verdict')}` — {br.get('summary', '')}",
+        ]
+        for bf in br.get("findings") or []:
+            lines.append(
+                f"- **{bf.get('id')}** [`{bf.get('qualifying_reason')}`] at `{bf.get('where')}`: "
+                f"{bf.get('title')} → {bf.get('better_decision')}"
+                + (f" _(evaluated in `{bf['decision_id']}`)_" if bf.get("decision_id") else " _(pending `decide --from-better-review`)_"))
+        lines.append("")
+    lines += [
         "## 1. Work Items & Primary Context",
         "",
         wi.render_work_items_md(wi_store, compact=True).rstrip(),
@@ -1139,8 +1537,8 @@ def build_review_doc(epic):
         lines += ["_No decisions were settled by decision-maker during this planning run._", ""]
     else:
         lines += [
-            "| ID | Round | Topic | Selected Option | Non-Selected Options | Reversibility | Confidence | Decided by |",
-            "|---|---|---|---|---|---|---|---|",
+            "| ID | Round | Topic | Selected Option | Source | Loss? | Non-Selected Options | Reversibility | Confidence | Decided by |",
+            "|---|---|---|---|---|---|---|---|---|---|",
         ]
         for x in items:
             non_sel = ", ".join(
@@ -1148,20 +1546,30 @@ def build_review_doc(epic):
                 if isinstance(o, dict)) or "-"
             rev = str(x.get("reversibility") or "-").split("—")[0].split("-")[0].strip()
             by = "**user override**" if x.get("decided_by") == "user" else "decision-maker"
+            if x["decision_id"] in sup_map:
+                by += f" _(superseded by {','.join(sup_map[x['decision_id']])})_"
+            loss_col = "**YES**" if x.get("accepts_loss") else "no"
             lines.append(
                 f"| {x['decision_id']} | r{x.get('round') or '-'} | "
                 f"{sw.cell(x.get('topic'))} | `{sw.cell(x.get('chosen_option'))}` | "
+                f"`{x.get('option_source', 'provided')}` | {loss_col} | "
                 f"{sw.cell(non_sel)} | {sw.cell(rev)} | {x.get('confidence', '-')} | {by} |")
         lines += ["", "## 3. Detailed Decisions, Tradeoffs & Non-Selected Options", ""]
         for x in items:
             by = ("**user (override)**" if x.get("decided_by") == "user"
                   else "decision-maker")
+            sup_note = (f" · **Superseded by**: `{', '.join(sup_map[x['decision_id']])}`"
+                        if x["decision_id"] in sup_map else "")
+            supersedes_note = (f" · **Supersedes**: `{', '.join(x['supersedes'])}`"
+                               if x.get("supersedes") else "")
             lines += [
                 f"### {x['decision_id']}: {x.get('topic')}",
                 "",
                 f"- **Kind**: `{x.get('kind')}` · **Round**: `{x.get('round') or '-'}` · "
-                f"**ADR section**: `{x.get('adr_section') or '-'}`",
-                f"- **Decided by**: {by} · **Confidence**: `{x.get('confidence', '-')}` · "
+                f"**ADR section**: `{x.get('adr_section') or '-'}`{supersedes_note}{sup_note}",
+                f"- **Decided by**: {by} · **Option source**: `{x.get('option_source', 'provided')}` · "
+                f"**Accepts loss**: `{'true' if x.get('accepts_loss') else 'false'}` · "
+                f"**Confidence**: `{x.get('confidence', '-')}` · "
                 f"**Reversibility**: {x.get('reversibility') or '-'}",
                 "",
                 "#### Question",
@@ -1271,15 +1679,47 @@ def cmd_attention(a):
             if took is not None and took > exp:
                 hits.append(f"{ar or 'challenger'}: no report after {took:.0f} min "
                             f"(expected {exp})")
-        breq = batch_dir(a.epic, f"R{r}") / "request.json"
-        if breq.exists():
+        exp_dm = lim.get("expected_decision_maker_min", 20)
+        for bid in round_batches(a.epic, r):
+            breq = batch_dir(a.epic, bid) / "request.json"
+            if breq.exists():
+                b = read_json(breq)
+                if b.get("status") == "open":
+                    took = sw.minutes_since(b.get("created"))
+                    if took is not None and took > exp_dm:
+                        hits.append(f"decision-maker ({bid}): no report after {took:.0f} min "
+                                    f"(expected {exp_dm})")
+    bd_root = decisions_dir(a.epic) / "batches"
+    if bd_root.exists():
+        exp_dm = lim.get("expected_decision_maker_min", 20)
+        r_bids = set(round_batches(a.epic, r))
+        for breq in sorted(bd_root.glob("*/request.json")):
+            bid = breq.parent.name
+            if bid in r_bids:
+                continue
             b = read_json(breq)
             if b.get("status") == "open":
-                exp_dm = lim.get("expected_decision_maker_min", 20)
                 took = sw.minutes_since(b.get("created"))
                 if took is not None and took > exp_dm:
-                    hits.append(f"decision-maker (R{r}): no report after {took:.0f} min "
+                    hits.append(f"decision-maker ({bid}): no report after {took:.0f} min "
                                 f"(expected {exp_dm})")
+    br_req = better_review_dir(a.epic) / "request.json"
+    if br_req.exists() and not (better_review_dir(a.epic) / "report.json").exists():
+        b = read_json(br_req)
+        exp_br = lim.get("expected_better_reviewer_min", 20)
+        took = sw.minutes_since(b.get("created"))
+        if took is not None and took > exp_br:
+            hits.append(f"better-reviewer: no report after {took:.0f} min (expected {exp_br})")
+    br_rep = read_json(better_review_dir(a.epic) / "report.json", default={})
+    if br_rep and br_rep.get("verdict") == "findings":
+        pend_br = [f["id"] for f in (br_rep.get("findings") or []) if not f.get("decision_id")]
+        if pend_br:
+            hits.append(f"better-review findings awaiting `decide --from-better-review`: "
+                        f"{', '.join(pend_br)}")
+    unacked_loss = unacked_plan_loss_decisions(a.epic)
+    if unacked_loss:
+        ids = ", ".join(x["decision_id"] for x in unacked_loss)
+        hits.append(f"accepted data loss awaiting explicit user confirmation or override: {ids}")
     for ar in areas:
         if done[ar]:
             fs = read_json(rd / f"findings-{ar}.json")["findings"]
@@ -1341,6 +1781,14 @@ def cmd_close_round(a):
     rd, areas, done, chall = round_state(a.epic, r)
     if not all(done.values()) or not chall:
         die(f"round {r} is incomplete; see `round-status`")
+    open_batches = []
+    for bid in round_batches(a.epic, r):
+        breq = batch_dir(a.epic, bid) / "request.json"
+        if breq.exists() and read_json(breq).get("status") == "open":
+            open_batches.append(bid)
+    if open_batches:
+        die(f"round {r} still has open decision-maker batch(es): {', '.join(open_batches)}; "
+            "wait for them to report before closing the round")
     c = round_counts(a.epic, r)
     c["open_questions"] = a.open_questions
     c["converged"] = (c["new_decision_findings"] == 0 and c["challenge"] == "converged"
@@ -1349,21 +1797,24 @@ def cmd_close_round(a):
     c["closed"] = now()
     (rd / "adr-after.md").write_text(adr_path(a.epic).read_text())
     write_json(rd / "summary.json", c)
-    for l in (sw.launches_for(a.epic, f"{a.epic}/r{r}")
-              + sw.launches_for(a.epic, f"{a.epic}/d/R{r}")
-              + sw.launches_for(a.epic, f"{a.epic}/sub/R{r}/")):
+    rel_launches = list(sw.launches_for(a.epic, f"{a.epic}/r{r}"))
+    for bid in (round_batches(a.epic, r) or [f"R{r}"]):
+        rel_launches += sw.launches_for(a.epic, f"{a.epic}/d/{bid}")
+        rel_launches += sw.launches_for(a.epic, f"{a.epic}/sub/{bid}/")
+    for l in rel_launches:
         sw.release(l, a.dry_run)
     maxr = sw.load_config()["limits"]["max_rounds"]
     if c["converged"]:
         update_epic(a.epic, phase="converged")
-        doc_path, _ = write_review_doc(a.epic)
-        nxt = (f"converged: present the ADR and full bulk review doc ({doc_path}) "
-               "to the user for one bulk review, then `override` (if needed) and `accept`")
+        write_review_doc(a.epic)
+        nxt = (f"converged: run `better-review --epic {a.epic}` (fresh root-cause "
+               "audit on the finished ADR + code) before presenting `design-review.md` "
+               "to the user")
     elif r >= maxr:
         update_epic(a.epic, phase="max_rounds")
-        doc_path, _ = write_review_doc(a.epic)
-        nxt = (f"max_rounds ({maxr}) reached: present the ADR, bulk review doc ({doc_path}), "
-               "and what is still open to the user: accept/bulk-override, or allow another round")
+        write_review_doc(a.epic)
+        nxt = (f"max_rounds ({maxr}) reached: run `better-review --epic {a.epic}`, then "
+               "present the ADR, bulk review doc, and what is still open to the user")
     else:
         nxt = ("not converged: fold explorer findings and decision-maker decisions into the ADR, "
                "plan the next areas, then `explore` (no need to interrupt the user)")
@@ -1376,6 +1827,23 @@ def cmd_accept(a):
     if e.get("phase") not in ("converged", "max_rounds") and not a.force:
         die(f"epic is {e.get('phase')}; accept follows a converged round "
             "(or --force when the user accepts it anyway)")
+    br = read_json(better_review_dir(a.epic) / "report.json", default={})
+    if not br and not a.force:
+        die(f"run `better-review --epic {a.epic}` first so a fresh agent audits the "
+            "finished ADR + code for root-cause upgrades before acceptance "
+            "(or pass --force if the user explicitly skipped it)")
+    if br and br.get("verdict") == "findings" and not a.force:
+        pend_br = [f["id"] for f in (br.get("findings") or []) if not f.get("decision_id")]
+        if pend_br:
+            die(f"better-review finding(s) {', '.join(pend_br)} have not been evaluated "
+                f"yet; run `decide --epic {a.epic} --from-better-review` first")
+    unacked = unacked_plan_loss_decisions(a.epic)
+    if unacked:
+        ids = ", ".join(x["decision_id"] for x in unacked)
+        die(f"decision(s) {ids} accept data loss (`accepts_loss: true`) without explicit "
+            "user confirmation. Show their `loss_audit` table at the top of "
+            "`design-review.md` to the user first, then either `override` with a non-loss "
+            f"option or run `ack-loss --epic {a.epic} --id DEC-N --note \"...\"`")
     path = adr_path(a.epic)
     text = path.read_text()
     if adr_status(text) != "Accepted":
@@ -1542,6 +2010,10 @@ def main():
     c.add_argument("--question", help="ad-hoc question instead of a round batch")
     c.add_argument("--options", help="JSON array or comma-separated options (with --question)")
     c.add_argument("--option", action="append", default=[], help="single option (repeatable)")
+    c.add_argument("--risk-of-loss", action="store_true",
+                   help="with --question: mark this 1-decision session as loss-sensitive")
+    c.add_argument("--from-better-review", action="store_true",
+                   help="launch one isolated 1-decision session per better-review finding")
     c.add_argument("--evidence-file", help="file with raw verifiable facts only")
     sw.add_work_item_args(c)
     c.add_argument("--refresh-work-items", action="store_true")
@@ -1564,11 +2036,21 @@ def main():
     c = cmd("decisions", cmd_decisions)
     c.add_argument("--id", help="print full JSON of one decision (e.g. DEC-1)")
     c.add_argument("--json", action="store_true")
+    c = cmd("ack-loss", cmd_ack_loss)
+    c.add_argument("--id", required=True, help="decision id with accepts_loss=true, e.g. DEC-2")
+    c.add_argument("--note", required=True, help="user's explicit confirmation note")
     c = cmd("override", cmd_override)
     c.add_argument("--id", required=True, help="decision id to override, e.g. DEC-2")
     c.add_argument("--option", required=True, help="user's chosen option")
     c.add_argument("--decision", help="updated concrete decision text (defaults to --note)")
     c.add_argument("--note", required=True, help="user's rationale / direction")
+    c.add_argument("--accepts-loss", action="store_true",
+                   help="set only if the user's overridden choice itself accepts data loss")
+    c = cmd("better-review", cmd_better_review, dry=True)
+    c.add_argument("--again", action="store_true", help="re-run after ADR edits")
+    c.add_argument("--force", action="store_true", help="run even if phase is not converged")
+    c = cmd("better-record", cmd_better_record)
+    c.add_argument("--file", required=True, help="JSON audit file from better-reviewer")
     cmd("review-doc", cmd_review_doc).add_argument("--print", action="store_true")
     cmd("round-status", cmd_round_status).add_argument("--round", type=int)
     cmd("attention", cmd_attention)

@@ -26,9 +26,10 @@ Defaults written by `config init`:
     "coordinator":    {"harness": "claude", "model": "opus", "effort": "high"},
     "planner":        {"harness": "claude", "model": "opus", "effort": "high"},
     "implementor":    {"harness": "claude", "model": "opus", "effort": "medium"},
-    "reviewer":       {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
-    "decision-maker": {"harness": "claude", "model": "opus", "effort": "high"},
-    "explorer":       {"harness": "claude", "model": "opus", "effort": "medium"}
+    "reviewer":        {"harness": "agy", "model": "gemini-4-neon", "effort": "high"},
+    "decision-maker":  {"harness": "claude", "model": "opus", "effort": "high"},
+    "explorer":        {"harness": "claude", "model": "opus", "effort": "medium"},
+    "better-reviewer": {"harness": "agy", "model": "gemini-4-neon", "effort": "high"}
   },
   "limits": {"max_review_rounds": 3, "max_parallel_features": 4,
              "max_decision_explorers": 4}
@@ -155,6 +156,7 @@ launches.jsonl               every launch: role, harness, command, terminal, dis
 decisions/index.jsonl        summary index of every independent decision (`DEC-<n>`)
 decisions/DEC-N/             request.json, script-assembled prompt.md, decision.json, explorers/
 decisions.md                 full-context decision document (also committed to docs/decisions/<epic>.md)
+better-review/               fresh pre-delivery better-decision audit request.json & report.json
 features/<F>/feature.json    state, worktree, branch, base commit, dispatch, harnesses, cleaned
 features/<F>/gaps.jsonl      plan-vs-environment gaps and their resolution
 features/<F>/review-N.json   one file per review round
