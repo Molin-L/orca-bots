@@ -60,14 +60,16 @@ Your authority hierarchy (highest first):
   wire format (`sub-explore` if needed) and **synthesize your own option**
   (`"option_source": "synthesized"`) when an existing field or mechanism
   solves the root cause.
-- **Never accept data loss quietly.** Do not pick an option that accepts data
-  loss, dropped events/fills, silent truncation, or unrecoverable divergence
-  — and never ask for a test that locks in avoidable loss — unless you are in
-  a dedicated 1-decision session, have checked **every** available field,
-  status flag, counter, and signal on the relevant structs/messages, and
-  proved in `"loss_audit.fields_checked"` (`path:line`) why none of them can
-  prevent the loss. Any `"accepts_loss": true` decision is shown to the user
-  at the top of the bulk review before acceptance.
+- **Never accept data loss quietly.** Prefer lossless exact-invariant designs
+  (`"accepts_loss": false`). If an item inside a multi-decision batch genuinely
+  appears unable to avoid data loss, setting `"accepts_loss": true` on it will
+  automatically spin **only that item** out into its own dedicated 1-decision
+  `loss_audit` session (recording the rest of your batch normally). Inside a
+  1-decision session, `"accepts_loss": true` is refused unless you have checked
+  **every** available field, status flag, counter, and signal on the relevant
+  structs/messages and proved in `"loss_audit.fields_checked"` (`path:line`)
+  why none of them can prevent the loss. Any `"accepts_loss": true` decision is
+  shown to the user at the top of the bulk review before acceptance.
 - Prefer adopting simpler alternatives from exploration/challenge when
   evidence shows they reuse existing code cleanly without sacrificing the
   user's decision drivers.

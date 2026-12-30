@@ -18,14 +18,15 @@ bulk-override in one sitting.
 you ⇄ user: need (+ GitLab work items) → draft ADR → [draft approved]
   └─ round r (autonomous — zero mid-exploration interruptions):
        explorer × area (parallel, read-only)   → findings with evidence
-       challenger ×1 (independent model)       → open decisions (tags risk_of_loss) + root-cause ways
-       decision-maker × batches (≤5/batch;     → JSON decisions + option synthesis + loss_audit
-         risk_of_loss isolated 1-per-session)
+       challenger ×1 (independent model)       → open decisions + root-cause ways
+       decision-maker ×1 at a time (≤8/batch,  → JSON decisions + option synthesis
+         sequential queue; accepts_loss spins
+         out lazily to a 1-item loss_audit)
        you: fold findings + decisions into ADR → close-round → next round
   stop: converged (0 new decision findings, challenger converged, 0 open questions) or max_rounds
   └─ final fresh audit (autonomous):
        better-reviewer ×1 (reads ONLY converged ADR + context.md + code) → clean | root-cause findings
-       if findings: decision-maker ×1 per finding (--from-better-review) → fold upgrades into ADR
+       if findings: decision-maker ×1 at a time (--from-better-review)   → fold upgrades into ADR
 you ⇄ user (ONE bulk review): ADR + design-review.md (accepted-loss alerts FIRST, all DEC-n, tradeoffs)
        → Accept (commits ADR + docs/decisions/<epic>-plan.md), or bulk overrides / ack-loss in one reply
   end: ADR Accepted · bulk review doc committed · imple-swarm plan handed off
@@ -172,26 +173,33 @@ choices.
      skip step 4 and go straight to step 5 (`close-round --open-questions 0`).
    - Otherwise, launch the independent **`decision-maker`**:
      `PSWARM decide --epic <slug>`
-     The script automatically assembles fact-only prompt(s) from GitLab work
+     The script automatically assembles a fact-only prompt from GitLab work
      items, `context.md`, prior Decision History, round explorer findings, and
      `challenge.json` (never coordinator chat!):
-     - **Sharded for focus**: caps each session at `limits.max_decisions_per_batch`
-       (default `5`) so decisions are never rubber-stamped in 20–30 item batches.
-     - **Loss-isolated**: every `risk_of_loss: true` decision gets its **own
-       dedicated 1-decision session** (`R<r>-L<n>`), and `decision-record`
-       forbids accepting data loss inside a multi-decision batch or without
-       exhaustively auditing every field on the relevant struct/row/protocol
-       (`loss_audit.fields_checked`).
+     - **Strictly ONE `decision-maker` at a time (sequential queue, ≤8/batch)**:
+       caps each session at `limits.max_decisions_per_batch` (default `8`) to
+       prevent 20–30 item dilution without fanning out parallel `decision-maker`
+       workers. If a large round needs a second batch, it stays `queued` until
+       the first finishes so Batch 2 sees Batch 1's `DEC-<n>` in Decision History.
+     - **Lazy loss isolation (zero speculative fan-out)**: normal data-path
+       questions stay in the regular batch; **only** if `decision-maker`
+       actually proposes `accepts_loss: true` inside a multi-item batch does
+       `decision-record` automatically spin that single item out into a queued
+       1-decision `loss_audit` batch (`R<r>-L1`) requiring exhaustive
+       struct/protocol `loss_audit.fields_checked`.
      - **Option synthesis**: `decision-maker` treats challenger options as
        candidate framings, may emit targeted read-only `sub-explore` workers,
        and synthesizes its own option (`option_source: "synthesized"`) or
        supersedes an earlier heuristic (`supersedes: ["DEC-k"]`) whenever an
        exact field or invariant removes the failure class.
      End your turn.
-4. On wake, check `PSWARM round-status --epic <slug>` until **every** batch
-   launched for this round has status `decided`. Then inspect
-   `PSWARM decisions --epic <slug>` (and `--id DEC-<n>` for full JSON) and
-   **fold the round into the ADR**:
+4. On wake, check `PSWARM round-status --epic <slug>`:
+   - If any batch is still `queued` (a next sequential batch or a spun-out
+     `R<r>-L1` loss audit), run `PSWARM decide --epic <slug>` to launch the
+     next one and end your turn.
+   - Once **every** batch of this round is `decided`, inspect
+     `PSWARM decisions --epic <slug>` (and `--id DEC-<n>` for full JSON) and
+     **fold the round into the ADR**:
    - `confirms`: move to Facts with evidence and drop *(unverified)*.
    - `contradicts`, `new_fact`, `risk`, `alternative`, and challenger
      `open_decisions`: fold the `decision-maker`'s concrete `DEC-<n>`
@@ -218,8 +226,9 @@ choices.
      concrete `path:line` evidence proves a root-cause upgrade.
    - If `better-review` reports `verdict: "findings"`, run
      `PSWARM decide --epic <slug> --from-better-review` (launches **one
-     isolated 1-decision session per finding**) and end your turn. When
-     decided, fold any adopted upgrades into the ADR.
+     isolated 1-decision session at a time** across the findings) and end your
+     turn; repeat on wake if another `BR-*` finding remains `queued`, then fold
+     any adopted upgrades into the ADR.
    - Once `better-review` is `clean` (or its findings are decided and folded
      into the ADR), proceed to the user's single bulk review.
 

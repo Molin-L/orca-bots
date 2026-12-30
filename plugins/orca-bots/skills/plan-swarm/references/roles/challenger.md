@@ -66,12 +66,7 @@ without it.
    - test strategy for the risky parts
    - anything a finding contradicted that the ADR still assumes
 
-   Each item becomes an `open_decisions` entry. Set `"risk_of_loss": true`
-   whenever any option or the current ADR draft could cause **data loss,
-   dropped events/fills/updates, silent truncation, or unrecoverable state
-   divergence** (`false` otherwise). Items with `risk_of_loss: true` are
-   routed to their own dedicated 1-decision session with mandatory struct-field
-   exhaustion.
+   Each item becomes an `open_decisions` entry.
    - **Never frame a false dichotomy around data loss.** Before offering
      "complex workaround vs accept the loss" in `options`, read every field on
      the relevant struct, row, schema, or wire message (`path:line`) and ask:
@@ -103,7 +98,6 @@ Write the report to `{{STATE}}/rounds/<round>/draft-challenge.json`:
   "open_decisions": [
     {"topic": "retry policy on 429", "where": "Decision §3",
      "why_open": "ADR says 'retry' but not how often or with what backoff",
-     "risk_of_loss": false,
      "options": ["no retry", "3× exponential from 200 ms", "honour Retry-After"],
      "not_settled_by": "C4 says 'fail fast on 5xx' but says nothing about 429",
      "evidence": ["src/http/client.py:88 already parses Retry-After"]}

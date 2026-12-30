@@ -32,9 +32,9 @@ imple-swarm skill must be installed next to this one.
   finding --epic --round --area   record an explorer's findings (explorer calls)
   challenge --epic SLUG           launch the challenger for the current round
   challenge-record --epic --round record the challenger's report (challenger calls)
-  decide --epic SLUG              assemble fact-only prompt(s) for the current round
-                                  (sharded by max_decisions_per_batch; risk_of_loss
-                                  items isolated 1-per-session) or --from-better-review
+  decide --epic SLUG              launch ONE decision-maker batch at a time (≤8 items,
+                                  queued sequentially so later batches see earlier DEC-n;
+                                  any accepts_loss item auto-spins out to a 1-item audit)
   sub-explore --epic --batch      emit read-only explorer subagents (decision-maker calls)
   sub-explorer-finding ...        record a sub-explorer's findings JSON (explorer calls)
   sub-explore-status ...          show sub-explorer status for a decision batch
@@ -93,7 +93,7 @@ DEFAULT_CONFIG = {
     },
     "limits": {"max_rounds": 4, "max_parallel_explorers": 4,
                "max_decision_explorers": 4,
-               "max_decisions_per_batch": 5,
+               "max_decisions_per_batch": 8,
                "auto_trust_swarm_folders": True,
                # `attention` flags a session that has not reported after this long
                "expected_explorer_min": 20, "expected_challenger_min": 20,
@@ -435,24 +435,18 @@ def cmd_challenge_record(a):
             errs.append(f"open decision #{i} ({d.get('topic', '?')}): not_settled_by "
                         "missing: name the closest context entry or Decision log row "
                         "and why it does not answer this (or 'nothing close')")
-        if not isinstance(d.get("risk_of_loss"), bool):
-            errs.append(f"open decision #{i} ({d.get('topic', '?')}): risk_of_loss "
-                        "must be boolean (true if any option or current draft risks "
-                        "data loss, dropped updates/events, truncation, or divergence)")
     if rec.get("verdict") == "converged" and rec.get("open_decisions"):
         errs.append("converged cannot carry open_decisions")
     if not rec.get("summary"):
         errs.append("summary missing")
     if errs:
         die("; ".join(errs))
-    loss_n = sum(1 for d in (rec.get("open_decisions") or []) if d.get("risk_of_loss"))
     rec.update(round=a.round, recorded=now(),
                challenger=sw.role_settings(sw.load_config(), "challenger"))
     write_json(rd / "challenge.json", rec)
     print(f"round {a.round} challenge: {rec['verdict']}, "
-          f"{len(rec['open_decisions'])} open decision(s)"
-          + (f" ({loss_n} loss-sensitive -> isolated 1-per-session)" if loss_n else "")
-          + f", {len(rec['alternatives'])} alternative(s)")
+          f"{len(rec['open_decisions'])} open decision(s), "
+          f"{len(rec['alternatives'])} alternative(s)")
 
 
 def round_counts(epic, r):
@@ -492,10 +486,15 @@ def cmd_round_status(a):
         breq = batch_dir(a.epic, bid) / "request.json"
         if breq.exists():
             b = read_json(breq)
-            tag = " [loss-isolated]" if b.get("mode") == "round_loss" else ""
+            tag = (" [1-item loss audit]" if b.get("mode") in ("loss_audit", "round_loss")
+                   else "")
+            spun = b.get("spun_out_loss_batches") or []
+            spun_str = (f" -> spun out {', '.join(spun)}" if spun else "")
             print(f"  {('decide:' + bid):<16} {b.get('status', 'open')}{tag}"
                   + (f" ({len(b.get('decision_ids') or [])} decision(s))"
-                     if b.get("decision_ids") else ""))
+                     if b.get("decision_ids") is not None and b.get("status") == "decided"
+                     else "")
+                  + spun_str)
     print(json.dumps(round_counts(a.epic, r), indent=2))
 
 
@@ -733,7 +732,43 @@ Once recorded, send `worker_done` and stop."""
             f"- **Mode**: `{req['mode']}`"
             + (f" (round {req['round']})" if req.get("round") else "")
             + (" · **Isolated 1-decision session**" if req.get("loss_isolated") else ""), ""]
-    if req.get("mode") == "round_loss" or req.get("risk_of_loss"):
+    if req.get("mode") == "loss_audit":
+        sec4 += [
+            "### ⚠️ Dedicated 1-Decision Loss-Audit Session (Spun Out From Batch)",
+            "",
+            "An earlier multi-decision batch tentatively proposed `\"accepts_loss\": true` "
+            "on this item. Data loss can NEVER be accepted quietly inside a multi-decision "
+            "batch, so this single decision was isolated into its own session:",
+            "1. Open the actual struct, row, schema, wire message, and interface "
+            "definitions (`path:line`, spawning `sub-explore` if needed) and inspect "
+            "**every field, status enum, target quantity, counter, and protocol signal**.",
+            "2. Ask: **which existing field or invariant eliminates this loss or replaces "
+            "the heuristic?** Whenever one exists, synthesize and select that lossless "
+            "option (`\"accepts_loss\": false`, `\"option_source\": \"synthesized\"`).",
+            "3. Only if **no** field or mechanism in the codebase can prevent the loss, "
+            "set `\"accepts_loss\": true` and populate `\"loss_audit.fields_checked\"` "
+            "with every field you inspected (`path:line`), so it is shown directly to the user.",
+            "",
+            "#### Tentative loss-accepting proposal to audit & challenge",
+            "",
+            "```json",
+            json.dumps(req.get("loss_candidate") or {}, indent=2),
+            "```",
+            "",
+        ]
+        if req.get("round_findings"):
+            sec4 += [
+                "#### Round explorer decision-relevant findings",
+                "",
+                "```json",
+                json.dumps(req.get("round_findings") or [], indent=2),
+                "```",
+                "",
+            ]
+        if req.get("finding_files"):
+            sec4 += ["Full explorer finding files:"] + [
+                f"- `{p}`" for p in req["finding_files"]] + [""]
+    elif req.get("mode") == "round_loss" or req.get("risk_of_loss"):
         sec4 += [
             "### ⚠️ Dedicated Loss-Sensitive Session (1 decision only)",
             "",
@@ -824,52 +859,63 @@ def _next_free_batch_id(epic, base_id, force=False):
     return f"{base_id}-{k}"
 
 
-def _prepare_and_launch_batches(epic, e, specs, prompt_only, dry_run):
-    """Write request.json + prompt.md for one or more batches, and launch in parallel."""
-    prepared = []
-    for batch_id, req in specs:
-        bdir = batch_dir(epic, batch_id)
-        bdir.mkdir(parents=True, exist_ok=True)
-        write_json(bdir / "request.json", req)
-        prompt_text = assemble_plan_decision_prompt(epic, batch_id, req)
-        prompt_path = bdir / "prompt.md"
-        prompt_path.write_text(prompt_text)
-        brief = sw.write_brief(epic, f"decision-{batch_id}", prompt_text)
-        prepared.append((batch_id, bdir, req, prompt_path, brief))
+def _launch_single_queued_batch(epic, e, batch_id, prompt_only, dry_run,
+                                queued_after=()):
+    """Assemble prompt FRESH at launch time (so Decision History includes all
+    decisions from earlier batches!) and launch ONLY this one batch."""
+    bdir = batch_dir(epic, batch_id)
+    req = read_json(bdir / "request.json")
+    prompt_text = assemble_plan_decision_prompt(epic, batch_id, req)
+    prompt_path = bdir / "prompt.md"
+    prompt_path.write_text(prompt_text)
+    brief = sw.write_brief(epic, f"decision-{batch_id}", prompt_text)
 
     if prompt_only:
-        out = [{"batch_id": bid, "mode": req["mode"], "loss_isolated": req.get("loss_isolated"),
-                "prompt": str(pp), "request": str(bdir / "request.json")}
-               for bid, bdir, req, pp, _ in prepared]
-        print(json.dumps(out[0] if len(out) == 1 else {"batches": out}, indent=2))
+        print(json.dumps({
+            "batch_id": batch_id, "mode": req["mode"],
+            "loss_isolated": req.get("loss_isolated"),
+            "prompt": str(prompt_path), "request": str(bdir / "request.json"),
+            "queued_after": list(queued_after),
+        }, indent=2))
         return
 
-    lim = sw.load_config()["limits"].get("max_parallel_explorers", 4)
+    req["status"] = "open"
+    req["launched_at"] = now()
+    req["prompt"] = str(prompt_path)
+    write_json(bdir / "request.json", req)
+    out = sw.start_role("decision-maker", epic, f"{epic}/d/{batch_id}: decide",
+                        f"path:{e['workspace']}", dry_run, spec_file=brief)
+    if not dry_run:
+        req.update(dispatch=out.get("dispatch"), task=out.get("task"),
+                   decision_maker=out.get("harness"))
+        write_json(bdir / "request.json", req)
+    print(json.dumps({
+        "batch_id": batch_id, "mode": req["mode"],
+        "loss_isolated": req.get("loss_isolated"),
+        "prompt": str(prompt_path), "launch": out,
+        "queued_after": list(queued_after),
+    }, indent=2))
 
-    def launch_one(item):
-        bid, bdir, req, pp, brief = item
-        out = sw.start_role("decision-maker", epic, f"{epic}/d/{bid}: decide",
-                            f"path:{e['workspace']}", dry_run, spec_file=brief)
-        if not dry_run:
-            req.update(dispatch=out.get("dispatch"), task=out.get("task"),
-                       decision_maker=out.get("harness"), prompt=str(pp))
-            write_json(bdir / "request.json", req)
-        return {"batch_id": bid, "mode": req["mode"],
-                "loss_isolated": req.get("loss_isolated"),
-                "prompt": str(pp), "launch": out}
 
-    res = run_parallel([(it[0], (lambda it=it: launch_one(it))) for it in prepared], lim)
-    ordered = [res[it[0]] for it in prepared]
-    print(json.dumps(ordered[0] if len(ordered) == 1 else {"batches": ordered}, indent=2))
-    if any(isinstance(v, str) for v in ordered):
-        sys.exit(1)
+def _better_review_batches(epic):
+    bd = decisions_dir(epic) / "batches"
+    if not bd.exists():
+        return []
+    out = []
+    for rp in sorted(bd.glob("BR*/request.json")):
+        req = read_json(rp)
+        if req.get("mode") == "better_review":
+            out.append(rp.parent.name)
+    return out
 
 
 def cmd_decide(a):
-    """Assemble fact-only prompt(s) for plan-swarm's decision-maker and launch:
-    - round mode (default): isolates risk_of_loss items into dedicated 1-decision
-      sessions and shards remaining items by limits.max_decisions_per_batch
-    - --from-better-review: launches 1 isolated session per better-review finding
+    """Launch at most ONE decision-maker session at a time so Orca never fans out
+    parallel decision-makers that cannot see each other's decisions:
+    - round mode (default): chunks open items by limits.max_decisions_per_batch
+      (default 8), queues them sequentially, and launches the next queued batch
+      with fresh Decision History (including any lazy loss_audit spin-outs)
+    - --from-better-review: queues 1 session per finding, launching 1 at a time
     - --question: ad-hoc 1-decision session"""
     d = sw.state_dir(a.epic)
     e = epic_json(a.epic)
@@ -903,42 +949,61 @@ def cmd_decide(a):
 
     if a.question:
         batch_id = next_adhoc_batch_id(a.epic)
-        req = {
+        bdir = batch_dir(a.epic, batch_id)
+        bdir.mkdir(parents=True, exist_ok=True)
+        write_json(bdir / "request.json", {
             "batch_id": batch_id, "epic": a.epic, "mode": "adhoc", "round": a.round,
             "question": a.question,
             "options": sw.parse_options(a.options, a.option),
             "risk_of_loss": bool(a.risk_of_loss),
             "loss_isolated": True, "expected_items": 1,
             "evidence": evidence, "worktree": e["workspace"],
-            "status": "open", "created": now(),
-        }
-        _prepare_and_launch_batches(a.epic, e, [(batch_id, req)], a.prompt_only, a.dry_run)
+            "status": "queued", "created": now(),
+        })
+        _launch_single_queued_batch(a.epic, e, batch_id, a.prompt_only, a.dry_run)
         return
 
     if a.from_better_review:
         br_path = better_review_dir(a.epic) / "report.json"
         if not br_path.exists():
             die(f"no better-review report yet; run `better-review --epic {a.epic}` first")
-        br = read_json(br_path)
-        pending = [f for f in (br.get("findings") or [])
-                   if a.force or not f.get("decision_id")]
-        if not pending:
-            print("better-review has no unresolved findings")
-            return
-        specs = []
-        for idx, bf in enumerate(pending, 1):
-            base = re.sub(r"[^A-Za-z0-9._-]+", "", bf.get("id") or f"BR-{idx}")
-            bid = _next_free_batch_id(a.epic, base, force=a.force)
-            specs.append((bid, {
-                "batch_id": bid, "epic": a.epic, "mode": "better_review",
-                "better_finding_id": bf.get("id"),
-                "better_finding": bf,
-                "risk_of_loss": bool(bf.get("eliminates_loss")),
-                "loss_isolated": True, "expected_items": 1,
-                "evidence": evidence, "worktree": e["workspace"],
-                "status": "open", "created": now(),
-            }))
-        _prepare_and_launch_batches(a.epic, e, specs, a.prompt_only, a.dry_run)
+        existing_br = _better_review_batches(a.epic)
+        for bid in existing_br:
+            st = read_json(batch_dir(a.epic, bid) / "request.json").get("status")
+            if st == "open" and not a.force:
+                die(f"better-review batch {bid} is currently running; wait for "
+                    "worker_done before launching the next queued batch")
+        queued_br = [bid for bid in existing_br
+                     if read_json(batch_dir(a.epic, bid) / "request.json").get("status") == "queued"]
+        if not queued_br:
+            br = read_json(br_path)
+            already_queued_fids = {
+                read_json(batch_dir(a.epic, bid) / "request.json").get("better_finding_id")
+                for bid in existing_br
+            }
+            pending = [f for f in (br.get("findings") or [])
+                       if a.force or (not f.get("decision_id") and f.get("id") not in already_queued_fids)]
+            if not pending:
+                print("better-review has no unresolved findings")
+                return
+            for idx, bf in enumerate(pending, 1):
+                base = re.sub(r"[^A-Za-z0-9._-]+", "", bf.get("id") or f"BR-{idx}")
+                bid = _next_free_batch_id(a.epic, base, force=a.force)
+                bdir = batch_dir(a.epic, bid)
+                bdir.mkdir(parents=True, exist_ok=True)
+                write_json(bdir / "request.json", {
+                    "batch_id": bid, "epic": a.epic, "mode": "better_review",
+                    "better_finding_id": bf.get("id"),
+                    "better_finding": bf,
+                    "risk_of_loss": bool(bf.get("eliminates_loss")),
+                    "loss_isolated": True, "expected_items": 1,
+                    "evidence": evidence, "worktree": e["workspace"],
+                    "status": "queued", "created": now(),
+                })
+                queued_br.append(bid)
+        _launch_single_queued_batch(
+            a.epic, e, queued_br[0], a.prompt_only, a.dry_run,
+            queued_after=queued_br[1:])
         return
 
     r = a.round or current_round(a.epic)
@@ -947,6 +1012,26 @@ def cmd_decide(a):
     rd, areas, done, chall = round_state(a.epic, r)
     if not all(done.values()) or not chall:
         die(f"round {r} needs all explorer findings and `challenge` before `decide`")
+
+    # If batches for this round are already queued/running (including lazy loss_audit
+    # spin-outs), enforce 1-at-a-time execution and advance the queue.
+    existing = round_batches(a.epic, r)
+    if existing and not a.force:
+        open_bids = [bid for bid in existing
+                     if read_json(batch_dir(a.epic, bid) / "request.json").get("status") == "open"]
+        if open_bids:
+            die(f"batch {open_bids[0]} is currently running; only 1 decision-maker "
+                "runs at a time — wait for worker_done before launching the next batch")
+        queued_bids = [bid for bid in existing
+                       if read_json(batch_dir(a.epic, bid) / "request.json").get("status") == "queued"]
+        if queued_bids:
+            _launch_single_queued_batch(
+                a.epic, e, queued_bids[0], a.prompt_only, a.dry_run,
+                queued_after=queued_bids[1:])
+            return
+        die(f"all decision batches for round {r} ({', '.join(existing)}) are already "
+            "decided; fold decisions into the ADR and run `close-round`, or pass --force")
+
     finding_files = [str(rd / f"findings-{ar}.json") for ar in areas]
     round_findings = []
     for ar in areas:
@@ -960,23 +1045,22 @@ def cmd_decide(a):
         print(f"round {r}: nothing open to decide (converged); run `close-round --open-questions 0`")
         return
 
-    max_per_batch = max(1, int(sw.load_config()["limits"].get("max_decisions_per_batch", 5)))
-    loss_decs = [od for od in open_decs if od.get("risk_of_loss")]
-    reg_decs = [od for od in open_decs if not od.get("risk_of_loss")]
-
-    # Build sharded regular chunks (max_decisions_per_batch items per session)
-    reg_units = ([("open_decision", x) for x in reg_decs]
-                 + [("alternative", x) for x in alts])
-    findings_only = not reg_units and not loss_decs and bool(round_findings)
+    # Keep all items together up to max_decisions_per_batch (default 8) with NO
+    # speculative R<r>-L<n> pre-splitting. Loss isolation happens lazily in
+    # `decision-record` ONLY if decision-maker actually proposes accepts_loss=true.
+    max_per_batch = max(1, int(sw.load_config()["limits"].get("max_decisions_per_batch", 8)))
+    units = ([("open_decision", x) for x in open_decs]
+             + [("alternative", x) for x in alts])
+    findings_only = not units and bool(round_findings)
     if findings_only:
-        reg_units = [("finding", x) for x in round_findings]
+        units = [("finding", x) for x in round_findings]
 
-    chunks = ([reg_units[i:i + max_per_batch]
-               for i in range(0, len(reg_units), max_per_batch)]
-              if reg_units else ([] if loss_decs else [[]]))
+    chunks = ([units[i:i + max_per_batch]
+               for i in range(0, len(units), max_per_batch)]
+              if units else [[]])
 
-    specs = []
-    single_unsharded = (len(chunks) == 1 and not loss_decs)
+    new_bids = []
+    single_unsharded = (len(chunks) == 1)
     for k, chunk in enumerate(chunks, 1):
         base_id = f"R{r}" if single_unsharded else f"R{r}-{k}"
         bid = _next_free_batch_id(a.epic, base_id, force=a.force)
@@ -985,7 +1069,9 @@ def cmd_decide(a):
         c_find = ([x for kind, x in chunk if kind == "finding"]
                   if findings_only else round_findings)
         item_count = len(chunk) if chunk else max(1, len(c_find))
-        specs.append((bid, {
+        bdir = batch_dir(a.epic, bid)
+        bdir.mkdir(parents=True, exist_ok=True)
+        write_json(bdir / "request.json", {
             "batch_id": bid, "epic": a.epic, "mode": "round", "round": r,
             "loss_isolated": item_count == 1,
             "expected_items": item_count,
@@ -996,28 +1082,15 @@ def cmd_decide(a):
             "round_findings": c_find,
             "finding_files": finding_files,
             "evidence": evidence, "worktree": e["workspace"],
-            "status": "open", "created": now(),
-        }))
+            "status": "queued", "created": now(),
+        })
+        new_bids.append(bid)
 
-    for l_idx, lod in enumerate(loss_decs, 1):
-        bid = _next_free_batch_id(a.epic, f"R{r}-L{l_idx}", force=a.force)
-        specs.append((bid, {
-            "batch_id": bid, "epic": a.epic, "mode": "round_loss", "round": r,
-            "risk_of_loss": True, "loss_isolated": True, "expected_items": 1,
-            "challenge": {
-                "verdict": chall.get("verdict"), "summary": chall.get("summary"),
-                "open_decisions": [lod], "alternatives": [],
-            },
-            "round_findings": round_findings,
-            "finding_files": finding_files,
-            "evidence": evidence, "worktree": e["workspace"],
-            "status": "open", "created": now(),
-        }))
-
-    prev_batches = round_batches(a.epic, r)
-    all_bids = list(dict.fromkeys(prev_batches + [bid for bid, _ in specs]))
+    all_bids = list(dict.fromkeys(existing + new_bids))
     write_json(rd / "batches.json", {"round": r, "batches": all_bids, "updated": now()})
-    _prepare_and_launch_batches(a.epic, e, specs, a.prompt_only, a.dry_run)
+    _launch_single_queued_batch(
+        a.epic, e, new_bids[0], a.prompt_only, a.dry_run,
+        queued_after=new_bids[1:])
 
 
 def cmd_sub_explore(a):
@@ -1153,12 +1226,22 @@ def cmd_sub_explore_status(a):
             print(f"running  {aid:<20} waiting for findings")
 
 
+def _next_loss_audit_batch_id(epic, r):
+    prefix = f"R{r}-L" if r else "LA-"
+    k = 1
+    while (batch_dir(epic, f"{prefix}{k}") / "request.json").exists():
+        k += 1
+    return f"{prefix}{k}"
+
+
 def cmd_decision_record(a):
     """Validate and record a plan-swarm decision-maker JSON batch (recorded once).
-    Assigns sequential DEC-<n> IDs so the user can review and bulk-override them."""
+    If a multi-decision batch contains an `accepts_loss: true` proposal, records
+    all lossless items immediately and spins ONLY the loss-proposing item out
+    into a queued 1-decision `loss_audit` batch."""
     bdir = batch_dir(a.epic, a.batch)
     req = read_json(bdir / "request.json")
-    if req.get("status") != "open":
+    if req.get("status") not in ("open", "queued"):
         die(f"not recorded: batch {a.batch} is already {req.get('status')}. "
             "Each batch is recorded once; send worker_done and stop")
     rec = read_json(a.file)
@@ -1168,9 +1251,11 @@ def cmd_decision_record(a):
     if not isinstance(rec.get("summary"), str) or not rec["summary"].strip():
         errs.append("summary must be a non-empty string")
     items = rec.get("decisions")
+    is_single_session = False
     if not isinstance(items, list) or not items:
         errs.append("decisions must be a non-empty list")
     else:
+        is_single_session = (len(items) == 1 and bool(req.get("loss_isolated", len(items) == 1)))
         for i, item in enumerate(items):
             tag = f"decisions[{i}]"
             if not isinstance(item, dict):
@@ -1188,15 +1273,12 @@ def cmd_decision_record(a):
             if sup is not None and (not isinstance(sup, list) or not all(
                     isinstance(x, str) and re.fullmatch(r"DEC-\d+", x) for x in sup)):
                 errs.append(f"{tag}: supersedes must be a list of DEC-<n> strings")
-            errs += sw.validate_loss_audit(item, prefix=tag)
-            if item.get("accepts_loss") is True and (
-                    len(items) > 1 or not req.get("loss_isolated", len(items) == 1)):
-                errs.append(
-                    f"{tag}: cannot record accepts_loss=true inside a multi-decision "
-                    f"batch ({len(items)} decisions in {a.batch}). First inspect every "
-                    "struct/row/protocol field to synthesize a non-loss option; if loss "
-                    "is genuinely unavoidable, it must be decided in its own isolated "
-                    "1-decision session (`decide --question ... --risk-of-loss`)")
+            if not isinstance(item.get("accepts_loss"), bool):
+                errs.append(f"{tag}: accepts_loss is required and must be a boolean")
+            elif item.get("accepts_loss") is True and is_single_session:
+                # Only in the dedicated 1-decision session can loss actually be
+                # recorded, and it MUST carry the exhaustive fields_checked proof.
+                errs += sw.validate_loss_audit(item, prefix=tag)
             if item.get("confidence") not in CONFIDENCE_LEVELS:
                 errs.append(f"{tag}: confidence must be one of {CONFIDENCE_LEVELS}")
             non_sel = item.get("non_selected_options")
@@ -1226,12 +1308,33 @@ def cmd_decision_record(a):
     exp_dir = bdir / "explorers"
     sub_explorers = [str(p) for p in sorted(exp_dir.glob("findings-*.json"))] if exp_dir.exists() else []
     assigned = []
+    spun_out = []
     ts = now()
     with decision_lock(a.epic):
         dd = decisions_dir(a.epic)
         dd.mkdir(parents=True, exist_ok=True)
         n = next_decision_num(a.epic)
         for item in items:
+            if item.get("accepts_loss") is True and not is_single_session:
+                # Lazy loss isolation: never let a multi-decision batch quietly
+                # finalize data loss; spin ONLY this item into a queued 1-decision
+                # loss-audit session.
+                la_bid = _next_loss_audit_batch_id(a.epic, req.get("round"))
+                la_dir = batch_dir(a.epic, la_bid)
+                la_dir.mkdir(parents=True, exist_ok=True)
+                write_json(la_dir / "request.json", {
+                    "batch_id": la_bid, "epic": a.epic, "mode": "loss_audit",
+                    "round": req.get("round"), "spun_from": a.batch,
+                    "risk_of_loss": True, "loss_isolated": True, "expected_items": 1,
+                    "loss_candidate": item,
+                    "round_findings": req.get("round_findings") or [],
+                    "finding_files": req.get("finding_files") or [],
+                    "worktree": req.get("worktree"),
+                    "status": "queued", "created": ts,
+                })
+                spun_out.append(la_bid)
+                continue
+
             did = f"DEC-{n}"
             n += 1
             full = dict(item)
@@ -1248,13 +1351,25 @@ def cmd_decision_record(a):
             write_json(dd / f"{did}.json", full)
             assigned.append(did)
 
+        if spun_out and req.get("round"):
+            r_num = req["round"]
+            rd = round_dir(a.epic, r_num)
+            cur_bids = round_batches(a.epic, r_num)
+            write_json(rd / "batches.json", {
+                "round": r_num,
+                "batches": list(dict.fromkeys(cur_bids + spun_out)),
+                "updated": ts,
+            })
+
         write_json(bdir / "recorded.json", {
             "batch_id": a.batch, "summary": rec["summary"], "decision_ids": assigned,
+            "spun_out_loss_batches": spun_out,
             "recorded": ts, "sub_explorers": sub_explorers})
-        req.update(status="decided", decided_at=ts, decision_ids=assigned)
+        req.update(status="decided", decided_at=ts, decision_ids=assigned,
+                   spun_out_loss_batches=spun_out)
         write_json(bdir / "request.json", req)
         save_decision_index(a.epic)
-        if req.get("mode") == "better_review":
+        if req.get("mode") == "better_review" and assigned:
             br_path = better_review_dir(a.epic) / "report.json"
             if br_path.exists():
                 br = read_json(br_path)
@@ -1268,19 +1383,39 @@ def cmd_decision_record(a):
                 write_json(br_path, br)
             write_review_doc(a.epic)
 
-    print(f"batch {a.batch} recorded: {', '.join(assigned)} ({len(assigned)} decision(s))")
+    print(f"batch {a.batch} recorded: "
+          + (f"{', '.join(assigned)} ({len(assigned)} decision(s))" if assigned else "0 recorded")
+          + (f"; spun out {len(spun_out)} loss-proposing item(s) -> {', '.join(spun_out)}"
+             if spun_out else ""))
     print(f"summary: {rec['summary']}")
-    if any(it.get("accepts_loss") for it in items):
-        print("WARNING: batch includes an `accepts_loss: true` decision — it will be "
+    if is_single_session and any(it.get("accepts_loss") for it in items):
+        print("WARNING: batch recorded an `accepts_loss: true` decision — it will be "
               "highlighted at the top of `design-review.md` and blocks `accept` until "
               "the user explicitly overrides or acknowledges it (`ack-loss`).")
+
     if req.get("mode") == "better_review":
-        print("coordinator next: fold any upgraded decision into the ADR, regenerate "
-              "`review-doc`, and present the bulk review to the user")
+        rem_br = [bid for bid in _better_review_batches(a.epic)
+                  if read_json(batch_dir(a.epic, bid) / "request.json").get("status") == "queued"]
+        if rem_br:
+            print(f"coordinator next: {len(rem_br)} better-review batch(es) queued "
+                  f"({', '.join(rem_br)}) — run `decide --epic {a.epic} --from-better-review` "
+                  f"to launch `{rem_br[0]}`")
+        else:
+            print("coordinator next: fold any upgraded decision into the ADR, regenerate "
+                  "`review-doc`, and present the bulk review to the user")
     else:
-        print("coordinator next: once all batches of this round report, fold decisions "
-              "into the ADR (Decision, Options, Decision log, Implementation advice), "
-              "then run `close-round --open-questions 0`")
+        r_num = req.get("round")
+        rem = ([bid for bid in round_batches(a.epic, r_num)
+                if read_json(batch_dir(a.epic, bid) / "request.json").get("status") == "queued"]
+               if r_num else [])
+        if rem:
+            print(f"coordinator next: {len(rem)} queued batch(es) remain ({', '.join(rem)}) — "
+                  f"run `decide --epic {a.epic}` now to launch `{rem[0]}` "
+                  "(1 decision-maker runs at a time with updated Decision History)")
+        else:
+            print("coordinator next: all batches for this round are decided — fold "
+                  "decisions into the ADR (Decision, Options, Decision log, "
+                  "Implementation advice), then run `close-round --open-questions 0`")
     print("decision-maker: batch recorded. Send worker_done now, then stop")
 
 
@@ -1680,15 +1815,22 @@ def cmd_attention(a):
                 hits.append(f"{ar or 'challenger'}: no report after {took:.0f} min "
                             f"(expected {exp})")
         exp_dm = lim.get("expected_decision_maker_min", 20)
+        r_open, r_queued = [], []
         for bid in round_batches(a.epic, r):
             breq = batch_dir(a.epic, bid) / "request.json"
             if breq.exists():
                 b = read_json(breq)
                 if b.get("status") == "open":
-                    took = sw.minutes_since(b.get("created"))
+                    r_open.append(bid)
+                    took = sw.minutes_since(b.get("launched_at") or b.get("created"))
                     if took is not None and took > exp_dm:
                         hits.append(f"decision-maker ({bid}): no report after {took:.0f} min "
                                     f"(expected {exp_dm})")
+                elif b.get("status") == "queued":
+                    r_queued.append(bid)
+        if r_queued and not r_open:
+            hits.append(f"next decision-maker batch is queued ({r_queued[0]} of "
+                        f"{len(r_queued)} remaining): run `decide --epic {a.epic}`")
     bd_root = decisions_dir(a.epic) / "batches"
     if bd_root.exists():
         exp_dm = lim.get("expected_decision_maker_min", 20)
@@ -1781,14 +1923,21 @@ def cmd_close_round(a):
     rd, areas, done, chall = round_state(a.epic, r)
     if not all(done.values()) or not chall:
         die(f"round {r} is incomplete; see `round-status`")
-    open_batches = []
+    open_batches, queued_batches = [], []
     for bid in round_batches(a.epic, r):
         breq = batch_dir(a.epic, bid) / "request.json"
-        if breq.exists() and read_json(breq).get("status") == "open":
-            open_batches.append(bid)
+        if breq.exists():
+            st = read_json(breq).get("status")
+            if st == "open":
+                open_batches.append(bid)
+            elif st == "queued":
+                queued_batches.append(bid)
     if open_batches:
-        die(f"round {r} still has open decision-maker batch(es): {', '.join(open_batches)}; "
-            "wait for them to report before closing the round")
+        die(f"round {r} still has running decision-maker batch(es): {', '.join(open_batches)}; "
+            "wait for worker_done before closing the round")
+    if queued_batches:
+        die(f"round {r} still has queued decision-maker batch(es): {', '.join(queued_batches)}; "
+            f"run `decide --epic {a.epic}` to launch `{queued_batches[0]}` before closing the round")
     c = round_counts(a.epic, r)
     c["open_questions"] = a.open_questions
     c["converged"] = (c["new_decision_findings"] == 0 and c["challenge"] == "converged"
